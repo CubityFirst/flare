@@ -74,12 +74,12 @@ export async function loadSessionUser(c: Ctx): Promise<UserRow | null> {
   if (!token) return null;
   const id = await sha256Hex(token);
   const row = await c.env.DB.prepare(
-    `SELECT u.*, s.created_at AS session_created_at, s.expires_at AS session_expires_at, s.kind AS session_kind
+    `SELECT u.*, s.created_at AS session_created_at, s.kind AS session_kind
      FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.id = ? AND s.expires_at > ?`,
   )
     .bind(id, Date.now())
-    .first<UserRow & { session_created_at: number; session_expires_at: number; session_kind: string }>();
+    .first<UserRow & { session_created_at: number; session_kind: string }>();
   if (!row) return null;
   // A bearer token only works for an app session, and the app's token never works as a cookie.
   const mobile = row.session_kind === "mobile";
@@ -94,7 +94,7 @@ export async function loadSessionUser(c: Ctx): Promise<UserRow | null> {
     if (!mobile) deleteCookie(c, SESSION_COOKIE, { path: "/", secure: secure(c) });
     return null;
   }
-  const { session_created_at: _c, session_expires_at: _e, session_kind: _k, ...user } = row;
+  const { session_created_at: _c, session_kind: _k, ...user } = row;
   return withEffectiveRole(user, now);
 }
 
