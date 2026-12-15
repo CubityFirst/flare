@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html } from "hono/html";
-import type { AppEnv, Ctx, UserRow } from "../lib/context";
+import { type AppEnv, type Ctx, readBodyLimited, type UserRow } from "../lib/context";
 import { b64urlEncode, randomBytes, randomId, sha256Hex, signValue, utf8, verifySignedValue } from "../lib/encoding";
 import {
   endSessionUrl,
@@ -142,7 +142,15 @@ const b64urlSha256 = async (s: string) => b64urlEncode(await crypto.subtle.diges
 
 /** Trades a one-time code from the browser for the app's bearer session token. */
 auth.post("/mobile/token", async (c) => {
-  const body = (await c.req.json().catch(() => null)) as { code?: unknown; verifier?: unknown } | null;
+  // A code and a verifier are well under 1 KB; don't read more from an unauthenticated caller.
+  const raw = new TextDecoder().decode(await readBodyLimited(c, 4096));
+  const body = (() => {
+    try {
+      return JSON.parse(raw) as { code?: unknown; verifier?: unknown } | null;
+    } catch {
+      return null;
+    }
+  })();
   const code = typeof body?.code === "string" ? body.code : "";
   const verifier = typeof body?.verifier === "string" ? body.verifier : "";
   if (!code || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return c.json({ error: "Invalid request" }, 400);

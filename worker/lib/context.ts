@@ -51,18 +51,15 @@ export function parse<T extends z.ZodType>(schema: T, data: unknown): z.infer<T>
   return r.data;
 }
 
-export async function jsonBody(c: Ctx): Promise<unknown> {
-  try {
-    return await c.req.json();
-  } catch {
-    fail(400, "Invalid JSON body");
-  }
-}
-
-/** Message bodies are small: the longest field is a 4,096-character message. */
-export const MAX_FORM_BYTES = 64 * 1024;
-/** Multipart can carry a Pushover attachment (up to 5 MB there); Flare ignores it but must accept the request. */
-export const MAX_MULTIPART_BYTES = 6 * 1024 * 1024;
+/** JSON bodies on the signed-in API (settings, sends from the web app) are small. */
+export const MAX_JSON_BYTES = 256 * 1024;
+/** Flare's own send API: the longest field is a 4,096-character message, and there are no attachments. */
+export const MAX_MESSAGE_BYTES = 64 * 1024;
+/**
+ * The Pushover endpoint: clients may attach an image, as a multipart file or base64 in a form
+ * field (up to 5 MB at Pushover). Flare ignores it, but must still accept the message.
+ */
+export const MAX_PUSHOVER_BYTES = 8 * 1024 * 1024;
 
 /**
  * Reads the whole request body, refusing with 413 once it passes `max` bytes: up front from
@@ -88,6 +85,9 @@ export async function readBodyLimited(c: Ctx, max: number): Promise<Uint8Array<A
     }
     chunks.push(value);
   }
+  if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
+    return chunks[0] as Uint8Array<ArrayBuffer>;
+  }
   const out = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -97,25 +97,41 @@ export async function readBodyLimited(c: Ctx, max: number): Promise<Uint8Array<A
   return out;
 }
 
+/** The request's media type, lowercased and without parameters ("multipart/form-data"). */
+export function mediaType(c: Ctx): string {
+  return (c.req.header("content-type") ?? "").split(";")[0].trim().toLowerCase();
+}
+
 /** Parses a multipart or urlencoded body that has already been read. */
-export function parseForm(body: Uint8Array<ArrayBuffer>, contentType: string): Promise<FormData> {
+export function parseForm(c: Ctx, body: Uint8Array<ArrayBuffer>): Promise<FormData> {
+  // Lowercase the media type for the parser, but keep the parameters: the boundary is case-sensitive.
+  const contentType = (c.req.header("content-type") ?? "").replace(/^[^;]*/, mediaType(c));
   return new Response(body, { headers: { "content-type": contentType } }).formData().catch(() => fail(400, "Invalid form body"));
 }
 
+export async function jsonBody(c: Ctx): Promise<unknown> {
+  const text = new TextDecoder().decode(await readBodyLimited(c, MAX_JSON_BYTES));
+  try {
+    return JSON.parse(text);
+  } catch {
+    fail(400, "Invalid JSON body");
+  }
+}
+
 /** Accepts JSON, urlencoded or multipart bodies (for Pushover-style clients and curl -F). */
-export async function flexibleBody(c: Ctx): Promise<Record<string, unknown>> {
-  const type = c.req.header("content-type") ?? "";
-  const body = await readBodyLimited(c, type.includes("multipart/") ? MAX_MULTIPART_BYTES : MAX_FORM_BYTES);
+export async function flexibleBody(c: Ctx, max = MAX_MESSAGE_BYTES): Promise<Record<string, unknown>> {
+  const type = mediaType(c);
+  const body = await readBodyLimited(c, max);
   const text = () => new TextDecoder().decode(body);
-  if (type.includes("application/json")) {
+  if (type === "application/json") {
     try {
       return JSON.parse(text()) as Record<string, unknown>;
     } catch {
       fail(400, "Invalid JSON body");
     }
   }
-  if (type.includes("form")) {
-    const form = await parseForm(body, type);
+  if (type === "application/x-www-form-urlencoded" || type === "multipart/form-data") {
+    const form = await parseForm(c, body);
     return Object.fromEntries([...form.entries()].filter(([, v]) => typeof v === "string"));
   }
   // No usable content type: accept a JSON object or urlencoded text.

@@ -22,7 +22,8 @@ export function toReceipt(r: ReceiptRow & { acknowledged_by_name?: string | null
     id: r.id,
     acknowledged: r.acknowledged_at !== null,
     acknowledgedAt: r.acknowledged_at,
-    acknowledgedBy: r.acknowledged_by_name ?? null,
+    // The acknowledger's display name, or their opaque user ID if they have none.
+    acknowledgedBy: r.acknowledged_by_name ?? r.acknowledged_by ?? null,
     lastSentAt: r.last_sent_at,
     sentCount: r.sent_count,
     expired: r.expired_at !== null || (r.acknowledged_at === null && Date.now() >= r.expire_at),
@@ -34,7 +35,8 @@ export function toReceipt(r: ReceiptRow & { acknowledged_by_name?: string | null
 
 export async function getReceipt(env: Env, id: string) {
   return env.DB.prepare(
-    `SELECT r.*, m.app_id, m.sender_user_id, COALESCE(u.name, u.email) AS acknowledged_by_name
+    // API-key clients may be anyone's script, so this never falls back to the user's email.
+    `SELECT r.*, m.app_id, m.sender_user_id, u.name AS acknowledged_by_name
      FROM receipts r JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.acknowledged_by
      WHERE r.id = ?`,
   )

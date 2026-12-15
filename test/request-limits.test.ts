@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 // The routes import the urgent-alert Durable Object, whose base class only exists in the Workers runtime.
 vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
 
-import { type AppEnv, flexibleBody, MAX_FORM_BYTES } from "../worker/lib/context";
+import { type AppEnv, flexibleBody, MAX_MESSAGE_BYTES } from "../worker/lib/context";
 import { pushoverCompat, v1 } from "../worker/routes/v1";
 
 /** A route that echoes what flexibleBody parsed, with the Worker's error format. */
@@ -50,14 +50,14 @@ describe("flexibleBody", () => {
   it("refuses an oversized body from its Content-Length without reading it", async () => {
     const res = await echo.request("/", {
       method: "POST",
-      headers: { "content-type": "application/json", "content-length": String(MAX_FORM_BYTES + 1) },
+      headers: { "content-type": "application/json", "content-length": String(MAX_MESSAGE_BYTES + 1) },
       body: "{}",
     });
     expect(res.status).toBe(413);
   });
 
   it("stops reading a body with no length as soon as it passes the limit", async () => {
-    const big = chunked(10 * MAX_FORM_BYTES);
+    const big = chunked(10 * MAX_MESSAGE_BYTES);
     const res = await echo.request(
       new Request("http://x/", {
         method: "POST",
@@ -69,6 +69,53 @@ describe("flexibleBody", () => {
     expect(res.status).toBe(413);
     // 64 KB in 8 KB chunks: it gives up after about 9 chunks, not all 80.
     expect(big.pulls()).toBeLessThan(15);
+  });
+});
+
+describe("content types", () => {
+  it("doesn't grant the multipart allowance to a JSON body that mentions multipart", async () => {
+    const res = await echo.request("/", {
+      method: "POST",
+      headers: { "content-type": 'application/json; note="multipart/"' },
+      body: JSON.stringify({ message: "x".repeat(MAX_MESSAGE_BYTES) }),
+    });
+    expect(res.status).toBe(413);
+  });
+
+  it("matches media types case-insensitively and keeps the boundary intact", async () => {
+    const form = new FormData();
+    form.set("message", "hi");
+    const req = new Request("http://x/", { method: "POST", body: form });
+    const type = req.headers.get("content-type")!.replace("multipart/form-data", "Multipart/Form-Data");
+    const res = await echo.request("/", { method: "POST", headers: { "content-type": type }, body: await req.arrayBuffer() });
+    expect(await res.json()).toEqual({ message: "hi" });
+  });
+});
+
+describe("Pushover endpoint", () => {
+  it("accepts a message carrying a large base64 attachment, which it ignores", async () => {
+    const db = { prepare: () => ({ bind: () => ({ first: async () => null }) }) };
+    const res = await pushoverCompat.request(
+      "/messages.json",
+      { method: "POST", body: new URLSearchParams({ token: "abc", message: "hi", attachment_base64: "A".repeat(200_000) }) },
+      { DB: db } as unknown as Env,
+    );
+    // Past the size limit and parsed: the fake database knows no keys.
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as { errors: string[] }).errors[0]).toBe("Invalid API key");
+  });
+
+  it("reads the token from the form body when cancelling a receipt", async () => {
+    const looked: unknown[] = [];
+    const db = { prepare: () => ({ bind: (...args: unknown[]) => (looked.push(...args), { first: async () => null }) }) };
+    const res = await pushoverCompat.request(
+      "/receipts/abc/cancel.json",
+      { method: "POST", body: new URLSearchParams({ token: "key" }) },
+      { DB: db } as unknown as Env,
+    );
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as { errors: string[] }).errors[0]).toBe("Invalid API key");
+    expect(looked).toHaveLength(1);
   });
 });
 

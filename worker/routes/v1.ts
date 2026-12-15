@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { BUILTIN_SOUNDS } from "@shared/sounds";
-import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, type UserRow } from "../lib/context";
+import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, MAX_PUSHOVER_BYTES, type UserRow } from "../lib/context";
 import { sha256Hex } from "../lib/encoding";
 import { cancelReceipt, getReceipt, toReceipt } from "../lib/receipts";
 import { sendMessage } from "../lib/send";
@@ -94,8 +94,8 @@ v1.get("/sounds", async (c) => {
   });
 });
 
-async function ownReceipt(c: Ctx, id: string, { queryToken = false } = {}) {
-  const { app, user } = await authenticateKey(c, undefined, { queryToken });
+async function ownReceipt(c: Ctx, id: string, opts: { queryToken?: boolean; body?: Record<string, unknown> } = {}) {
+  const { app, user } = await authenticateKey(c, opts.body, { queryToken: opts.queryToken });
   const r = await getReceipt(c.env, id);
   // Any key belonging to the same owner can read/cancel, so rotating keys doesn't orphan receipts.
   if (!r || (r.app_id !== app.id && r.sender_user_id !== user.id)) fail(404, "Receipt not found");
@@ -105,7 +105,7 @@ async function ownReceipt(c: Ctx, id: string, { queryToken = false } = {}) {
 v1.get("/receipts/:id", async (c) => c.json(toReceipt(await ownReceipt(c, c.req.param("id")))));
 
 v1.post("/receipts/:id/cancel", async (c) => {
-  const r = await ownReceipt(c, c.req.param("id"));
+  const r = await ownReceipt(c, c.req.param("id"), { body: await flexibleBody(c) });
   const cancelled = await cancelReceipt(c.env, r.id);
   return c.json({ ok: true, cancelled });
 });
@@ -124,7 +124,7 @@ pushoverCompat.onError((err, c) => {
 });
 
 pushoverCompat.post("/messages.json", async (c) => {
-  const body = await flexibleBody(c);
+  const body = await flexibleBody(c, MAX_PUSHOVER_BYTES);
   const { app, user } = await authenticateKey(c, body);
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, body);
   return c.json({ status: 1, request: res.id, ...(res.receipt ? { receipt: res.receipt } : {}) });
@@ -139,7 +139,8 @@ pushoverCompat.get("/receipts/:file", async (c) => {
     status: 1,
     acknowledged: r.acknowledged_at ? 1 : 0,
     acknowledged_at: s(r.acknowledged_at),
-    acknowledged_by: r.acknowledged_by_name ?? "",
+    // Like Pushover's user key: the opaque Flare user ID, the same value the callback gets.
+    acknowledged_by: r.acknowledged_by ?? "",
     last_delivered_at: s(r.last_sent_at),
     expired: r.expired_at || Date.now() >= r.expire_at ? 1 : 0,
     expires_at: s(r.expire_at),
@@ -149,7 +150,8 @@ pushoverCompat.get("/receipts/:file", async (c) => {
 });
 
 pushoverCompat.post("/receipts/:id/cancel.json", async (c) => {
-  const r = await ownReceipt(c, c.req.param("id"));
+  // Pushover clients send the token as a form field.
+  const r = await ownReceipt(c, c.req.param("id"), { body: await flexibleBody(c) });
   await cancelReceipt(c.env, r.id);
   return c.json({ status: 1 });
 });

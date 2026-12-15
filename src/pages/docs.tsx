@@ -30,7 +30,8 @@ export function DocsPage() {
             Create an app on the <strong>Apps &amp; API keys</strong> page and use its key as a bearer token. You can also pass it
             as an <code>X-API-Key</code> header or a <code>token</code> field in the body. Keys in the URL (<code>?token=</code>) are
             refused, because URLs end up in logs, except on the Pushover-compatible <code>GET</code> endpoints, which have no other
-            way to send one. Request bodies are limited to 64 KB (6 MB for multipart).
+            way to send one. Send requests are limited to 64 KB, or 8 MB on the Pushover endpoint, where clients may attach an
+            image (Flare ignores attachments).
           </p>
         </section>
 
