@@ -77,7 +77,8 @@ function CreateGroupDialog({ open, onOpenChange }: { open: boolean; onOpenChange
                 className="font-mono"
               />
               <FieldDescription>
-                Send to it with <code>to: "group:{slug || "…"}"</code>
+                2 to 40 lowercase letters, digits or hyphens, starting with a letter or digit. Send to it with{" "}
+                <code>to: "group:{slug || "…"}"</code>
               </FieldDescription>
             </Field>
             <Field>
@@ -148,7 +149,7 @@ export function GroupsPage() {
                     {g.myRole === "owner" && <Badge variant="secondary">Owner</Badge>}
                     {g.muted && <BellOff className="size-3.5 text-muted-foreground" aria-label="Muted" />}
                   </p>
-                  <p className="truncate text-xs text-muted-foreground">
+                  <p className="text-xs wrap-anywhere text-muted-foreground">
                     <span className="font-mono">group:{g.slug}</span> · {g.memberCount} {g.memberCount === 1 ? "member" : "members"}
                   </p>
                 </div>

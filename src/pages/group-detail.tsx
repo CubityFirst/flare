@@ -79,12 +79,12 @@ export function GroupDetailPage() {
             <MoreHorizontal />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
+        <DropdownMenuContent align="end" className="w-auto max-w-64">
           <DropdownMenuItem onSelect={() => setRole.mutate({ userId: m.userId, role: m.role === "owner" ? "member" : "owner" })}>
             <Crown /> {m.role === "owner" ? "Make member" : "Make owner"}
           </DropdownMenuItem>
           <DropdownMenuItem variant="destructive" onSelect={() => removeMember.mutate(m.userId)}>
-            <Trash2 /> Remove from group
+            <Trash2 /> <span className="min-w-0 wrap-break-word">Remove {m.name ?? m.email} from group</span>
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -166,11 +166,10 @@ export function GroupDetailPage() {
                   <AvatarFallback>{initials(m.name, m.email)}</AvatarFallback>
                 </Avatar>
                 <div className="min-w-0 flex-1">
-                  <p className="flex items-center gap-2 truncate text-sm font-medium">
-                    {m.name ?? m.email}
-                    {m.userId === user.id && <span className="text-muted-foreground">(you)</span>}
+                  <p className="text-sm font-medium wrap-anywhere">
+                    {m.name ?? m.email} {m.userId === user.id && <span className="text-muted-foreground">(you)</span>}
                   </p>
-                  <p className="truncate text-xs text-muted-foreground">
+                  <p className="text-xs wrap-anywhere text-muted-foreground">
                     {m.name && m.email ? `${m.email} · ` : ""}joined {timeAgo(m.joinedAt)}
                   </p>
                 </div>
