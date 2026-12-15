@@ -66,9 +66,9 @@ export async function upsertUser(env: Env, id: OidcIdentity): Promise<UserRow> {
   if (existing) {
     const status = existing.status === "pending" && autoApprove ? "active" : existing.status;
     await env.DB.prepare(
-      "UPDATE users SET email = ?, name = ?, picture = ?, role = ?, status = ?, last_login_at = ? WHERE id = ?",
+      "UPDATE users SET email = ?, email_verified = ?, name = ?, picture = ?, role = ?, status = ?, last_login_at = ? WHERE id = ?",
     )
-      .bind(id.email, id.name, id.picture, role, status, now, existing.id)
+      .bind(id.email, Number(id.emailVerified), id.name, id.picture, role, status, now, existing.id)
       .run();
     return { ...existing, email: id.email, name: id.name, picture: id.picture, role, status, last_login_at: now };
   }
@@ -86,10 +86,10 @@ export async function upsertUser(env: Env, id: OidcIdentity): Promise<UserRow> {
     last_login_at: now,
   };
   await env.DB.prepare(
-    `INSERT INTO users (id, oidc_iss, oidc_sub, email, name, picture, role, status, created_at, last_login_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO users (id, oidc_iss, oidc_sub, email, email_verified, name, picture, role, status, created_at, last_login_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(user.id, user.oidc_iss, user.oidc_sub, user.email, user.name, user.picture, user.role, user.status, now, now)
+    .bind(user.id, user.oidc_iss, user.oidc_sub, user.email, Number(id.emailVerified), user.name, user.picture, user.role, user.status, now, now)
     .run();
   return user;
 }

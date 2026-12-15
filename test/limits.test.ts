@@ -3,8 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 // The routes import the urgent-alert Durable Object, whose base class only exists in the Workers runtime.
 vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
 
-import { readdirSync, readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import type { AppRow, UserRow } from "../worker/lib/context";
 import {
   allowTokenExchange,
@@ -15,6 +13,7 @@ import {
 } from "../worker/lib/limits";
 import { sendMessage } from "../worker/lib/send";
 import { pushoverCompat, v1 } from "../worker/routes/v1";
+import { sqliteEnv } from "./sqlite";
 
 /** A rate limiter that allows `n` calls per key. */
 function limiter(n: number) {
@@ -122,44 +121,6 @@ describe("token exchange rate limit", () => {
   });
 });
 
-/**
- * A D1 stand-in over Node's built-in SQLite with the real migrations, so the cap's SQL runs
- * for real. `batch` runs in a transaction, like D1.
- */
-function sqliteEnv() {
-  const db = new DatabaseSync(":memory:");
-  for (const f of readdirSync("migrations").sort()) db.exec(readFileSync(`migrations/${f}`, "utf8"));
-  const statement = (sql: string, args: unknown[] = []) => ({
-    bind: (...a: unknown[]) => statement(sql, a),
-    first: async () => (db.prepare(sql).get(...(args as never[])) as unknown) ?? null,
-    all: async () => ({ results: db.prepare(sql).all(...(args as never[])) }),
-    run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...(args as never[])).changes) } }),
-    exec: () => ({ results: db.prepare(sql).all(...(args as never[])) }),
-  });
-  const started: string[] = [];
-  const env = {
-    DB: {
-      prepare: (sql: string) => statement(sql),
-      batch: async (stmts: ReturnType<typeof statement>[]) => {
-        db.exec("BEGIN");
-        try {
-          const out = stmts.map((s) => s.exec());
-          db.exec("COMMIT");
-          return out;
-        } catch (e) {
-          db.exec("ROLLBACK");
-          throw e;
-        }
-      },
-    },
-    URGENT: {
-      idFromName: (name: string) => name,
-      get: (id: string) => ({ start: async () => void started.push(id) }),
-    },
-  } as unknown as Env;
-  return { db, env, started };
-}
-
 function user(id: string): UserRow {
   return { id, oidc_iss: "i", oidc_sub: id, email: `${id}@example.com`, name: id, picture: null, role: "user", status: "active", created_at: 0, last_login_at: Date.now() };
 }
@@ -234,7 +195,8 @@ describe("caps on repeating urgent alerts", () => {
     t.db.prepare("UPDATE group_members SET muted = 1 WHERE user_id = 'bob'").run();
     const a = t.app("a1", "alice");
     for (let i = 0; i < MAX_REPEATING_PER_RECIPIENT; i++) await t.urgent("alice", a, "group:oncall");
-    // Bob got those only in his feed, so a direct alert to him still repeats.
+    // Bob got those only in his feed, so once he unmutes, a direct alert to him still repeats.
+    t.db.prepare("UPDATE group_members SET muted = 0 WHERE user_id = 'bob'").run();
     const direct = await t.urgent("alice", t.app("a2", "alice"), "user:bob@example.com");
     expect(direct.warning).toBeUndefined();
   });
@@ -250,6 +212,7 @@ describe("caps on repeating urgent alerts", () => {
     }
     expect(t.started).toHaveLength(0);
     // None of those took a place, so the app can still send an alert that repeats.
+    t.db.prepare("UPDATE group_members SET muted = 0").run();
     expect((await t.urgent("alice", a, "user:bob@example.com")).warning).toBeUndefined();
     expect(t.started).toHaveLength(1);
   });

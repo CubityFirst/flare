@@ -65,20 +65,27 @@ function splitSpecs(to: SendInput["to"] | undefined, user: string | undefined): 
   return specs;
 }
 
-async function sharesGroup(env: Env, a: string, b: string) {
+/**
+ * Whether `sender` may send directly to `recipient`, judged by the groups they share:
+ * null when they share none, otherwise whether it should notify. A direct message only
+ * notifies if the recipient hasn't muted every group they share with the sender, so muting
+ * a group also quiets direct messages from people you only know through it.
+ */
+async function sharedGroupNotify(env: Env, sender: string, recipient: string): Promise<boolean | null> {
   const row = await env.DB.prepare(
-    `SELECT 1 FROM group_members x JOIN group_members y ON x.group_id = y.group_id
-     WHERE x.user_id = ? AND y.user_id = ? LIMIT 1`,
+    `SELECT MAX(y.muted = 0) AS notify FROM group_members x JOIN group_members y ON x.group_id = y.group_id
+     WHERE x.user_id = ? AND y.user_id = ?`,
   )
-    .bind(a, b)
-    .first();
-  return Boolean(row);
+    .bind(sender, recipient)
+    .first<{ notify: number | null }>();
+  return row?.notify == null ? null : Boolean(row.notify);
 }
 
 /**
  * Resolves recipient specs to users, enforcing who the sender may reach:
  * - "me": the sender (for API keys, the app owner)
- * - "user:<email>" / "<email>": admins can reach anyone; others only people they share a group with
+ * - "user:<email>" / "<email>": admins can reach anyone; others only people they share a group
+ *   with, and only notifying if the recipient hasn't muted all of those groups
  * - "group:<slug>" / "<slug>": the sender must be a member (admins can send to any group)
  */
 export async function resolveRecipients(env: Env, sender: UserRow, specs: string[]): Promise<RecipientMap> {
@@ -109,10 +116,10 @@ export async function resolveRecipients(env: Env, sender: UserRow, specs: string
       )
         .bind(value)
         .first<{ id: string }>();
-      const allowed =
-        target && (sender.role === "admin" || target.id === sender.id || (await sharesGroup(env, sender.id, target.id)));
-      if (!target || !allowed) fail(400, `Unknown or unauthorised recipient: ${spec}`);
-      add(target.id, null, true);
+      const notify =
+        target && (sender.role === "admin" || target.id === sender.id || (await sharedGroupNotify(env, sender.id, target.id)));
+      if (!target || notify == null) fail(400, `Unknown or unauthorised recipient: ${spec}`);
+      add(target.id, null, notify);
       continue;
     }
 

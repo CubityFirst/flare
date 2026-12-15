@@ -13,7 +13,7 @@ Android app in `mobile/`. Sign-in is through cubityfir.st.
 - **Feed** of recent notifications with unread state, read/unread and delete.
 - **Apps and API keys:** one app per service, each with its own revocable keys.
 - **Priorities** from feed-only to urgent. Urgent alerts repeat until someone acknowledges them.
-- **Groups** to notify several people at once, with per-member mute.
+- **Groups** to notify several people at once. People join by accepting an invitation, and each member can mute a group.
 - **Sounds:** built-in sounds plus your own uploads.
 - **Pushover compatible**, so Home Assistant, Uptime Kuma and similar tools can point at Flare.
 

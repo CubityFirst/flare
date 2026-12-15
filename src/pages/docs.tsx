@@ -13,7 +13,7 @@ import {
 const PARAMS: [string, string, string][] = [
   ["message", "string, required", "The body, up to 4096 characters."],
   ["title", "string", "Defaults to the app name."],
-  ["to", "string or string[]", 'Recipients: "me" (default), "group:<slug>", or "user:<email>". Comma-separated strings work too.'],
+  ["to", "string or string[]", 'Recipients: "me" (default), "group:<slug>", or "user:<email>" for someone you share a group with. Comma-separated strings work too.'],
   ["priority", "-2 to 2", "-2 feed only, -1 quiet, 0 normal, 1 high (stays on screen), 2 urgent (repeats until acknowledged)."],
   ["sound", "string", "A built-in sound or one of your uploaded sounds, by slug."],
   ["url", "string", "A link shown with the message."],
