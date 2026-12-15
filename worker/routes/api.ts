@@ -923,7 +923,13 @@ api.delete("/groups/:id/members/:userId", async (c) => {
   const targetId = c.req.param("userId");
   const g = await loadGroup(c, c.req.param("id"), targetId === user.id ? "member" : "owner");
   await assertAnotherOwner(c, g.id, targetId);
-  await c.env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(g.id, targetId).run();
+  await c.env.DB.batch([
+    c.env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(g.id, targetId),
+    // An invitation renewed while they were joining mustn't let them back in without a new one.
+    c.env.DB.prepare(
+      "DELETE FROM group_invites WHERE group_id = ? AND email = (SELECT email FROM users WHERE id = ?)",
+    ).bind(g.id, targetId),
+  ]);
   return c.json({ ok: true });
 });
 

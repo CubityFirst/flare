@@ -111,6 +111,7 @@ function Invitations() {
     mutationFn: api.acceptInvite,
     onSuccess: (g) => {
       refresh();
+      void qc.invalidateQueries({ queryKey: ["group", g.id] });
       toast.success(`You joined ${g.name}`);
       navigate(`/groups/${g.id}`);
     },

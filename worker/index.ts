@@ -40,7 +40,7 @@ async function cleanup(env: Env) {
     ).bind(now, now - MOBILE_MAX_AGE, now - WEB_MAX_AGE),
     // Single-use app sign-in codes live for minutes; drop any that were never redeemed.
     env.DB.prepare("DELETE FROM mobile_codes WHERE expires_at < ?").bind(now),
-    env.DB.prepare("DELETE FROM group_invites WHERE created_at < ?").bind(now - INVITE_TTL),
+    env.DB.prepare("DELETE FROM group_invites WHERE created_at <= ?").bind(now - INVITE_TTL),
   ]);
 }
 

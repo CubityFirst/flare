@@ -148,8 +148,11 @@ describe("group invitations", () => {
     await t.call("alice", "POST", "/groups/g1/invites", { email: "bob@example.com" });
     const [invite] = (await t.call("bob", "GET", "/invites")).body;
     await t.call("bob", "POST", `/invites/${invite.id}/accept`);
+    // An invitation left over from a renewal mustn't let Bob back in after he leaves.
+    t.db.prepare("INSERT INTO group_invites (id, group_id, email, created_at) VALUES ('stale', 'g1', 'bob@example.com', ?)").run(Date.now());
     await t.call("bob", "DELETE", "/groups/g1/members/bob");
     expect(t.isMember("bob")).toBe(false);
+    expect((await t.call("bob", "GET", "/invites")).body).toEqual([]);
     // The old route used to add people straight away; now it only invites.
     expect((await t.call("alice", "POST", "/groups/g1/members", { email: "bob@example.com" })).status).toBe(201);
     expect(t.isMember("bob")).toBe(false);
@@ -190,6 +193,27 @@ describe("group invitations", () => {
     expect((await t.call("alice", "POST", "/groups/g1/invites", { email: "one-more@example.com" })).status).toBe(400);
     // Renewing one that's already open still works.
     expect((await t.call("alice", "POST", "/groups/g1/invites", { email: "p0@example.com" })).status).toBe(201);
+  });
+
+  it("only lets the group's owners cancel its invitations", async () => {
+    const t = await setup();
+    const created = await t.call("alice", "POST", "/groups/g1/invites", { email: "carol@example.com" });
+    t.db.prepare("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('g1', 'bob', 0)").run();
+    expect((await t.call("bob", "DELETE", `/groups/g1/invites/${created.body.id}`)).status).toBe(403);
+    // Bob owns another group, which doesn't let him cancel this one's invitations.
+    t.db.prepare("INSERT INTO groups (id, slug, name, created_at) VALUES ('g2', 'bobs', 'Bobs', 0)").run();
+    t.db.prepare("INSERT INTO group_members (group_id, user_id, role, created_at) VALUES ('g2', 'bob', 'owner', 0)").run();
+    await t.call("bob", "DELETE", `/groups/g2/invites/${created.body.id}`);
+    expect((await t.call("carol", "GET", "/invites")).body).toHaveLength(1);
+  });
+
+  it("matches the invitee's email whatever its case", async () => {
+    const t = await setup();
+    t.db.prepare("UPDATE users SET email = 'Bob@Example.COM' WHERE id = 'bob'").run();
+    await t.call("alice", "POST", "/groups/g1/invites", { email: "bob@example.com" });
+    const [invite] = (await t.call("bob", "GET", "/invites")).body;
+    expect((await t.call("bob", "POST", `/invites/${invite.id}/accept`)).status).toBe(200);
+    expect((await t.call("alice", "POST", "/groups/g1/invites", { email: "BOB@example.com" })).status).toBe(409);
   });
 
   it("only lets owners (and admins) invite", async () => {
