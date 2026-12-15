@@ -58,7 +58,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const signIn = useCallback(
     async (baseUrl = session.baseUrl, opts: { dev?: boolean } = {}) => {
-      const base = baseUrl.replace(/\/+$/, "");
+      const base = baseUrl.trim().replace(/\/+$/, "");
       const { verifier, challenge } = await pkcePair();
       const path = opts.dev ? "/auth/dev-login" : "/auth/login";
       const result = await WebBrowser.openAuthSessionAsync(`${base}${path}?mobile=${challenge}`, redirectFor(base), {

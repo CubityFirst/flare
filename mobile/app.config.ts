@@ -14,7 +14,8 @@ const googleServicesFile = existsSync("./google-services.json") ? "./google-serv
  * The Flare server, as an origin (no default port, lower-case host) so that it matches the
  * server's own URLs. Debug builds can point elsewhere from the sign-in screen.
  */
-const server = new URL(process.env.FLARE_URL ?? "https://flare.cubityfir.st");
+// `||`, not `??`: CI may pass an unset variable as an empty string.
+const server = new URL(process.env.FLARE_URL?.trim() || "https://flare.cubityfir.st");
 const flareUrl = server.origin;
 
 /**
