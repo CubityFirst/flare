@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import type { AppEnv, UserRow } from "../worker/lib/context";
 import { sha256Hex } from "../worker/lib/encoding";
 import { sendMessage } from "../worker/lib/send";
-import { api, INVITE_TTL } from "../worker/routes/api";
+import { api, INVITE_TTL, MAX_PENDING_INVITES } from "../worker/routes/api";
 import { sqliteEnv } from "./sqlite";
 
 const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
@@ -43,7 +43,7 @@ async function setup() {
     const u = userRow(id);
     t.db
       .prepare(
-        "INSERT INTO users (id, oidc_iss, oidc_sub, email, name, role, status, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, 'active', 0, ?)",
+        "INSERT INTO users (id, oidc_iss, oidc_sub, email, email_verified, name, role, status, created_at, last_login_at) VALUES (?, ?, ?, ?, 1, ?, ?, 'active', 0, ?)",
       )
       .run(u.id, u.oidc_iss, u.oidc_sub, u.email, u.name, u.role, now);
     t.db
@@ -130,6 +130,13 @@ describe("group invitations", () => {
     await t.call("bob", "POST", `/invites/${invite.id}/decline`);
     expect((await t.call("bob", "GET", "/invites")).body).toEqual([]);
     expect((await t.call("bob", "POST", `/invites/${invite.id}/accept`)).status).toBe(404);
+    // The owner still sees it as pending, like an invitation to an address with no account,
+    // and inviting again doesn't put it back in front of Bob.
+    expect((await t.call("alice", "GET", "/groups/g1")).body.invites.map((i: { email: string }) => i.email)).toEqual([
+      "bob@example.com",
+    ]);
+    await t.call("alice", "POST", "/groups/g1/invites", { email: "bob@example.com" });
+    expect((await t.call("bob", "GET", "/invites")).body).toEqual([]);
 
     const created = await t.call("alice", "POST", "/groups/g1/invites", { email: "carol@example.com" });
     expect((await t.call("alice", "DELETE", `/groups/g1/invites/${created.body.id}`)).status).toBe(200);
@@ -147,6 +154,42 @@ describe("group invitations", () => {
     expect((await t.call("alice", "POST", "/groups/g1/members", { email: "bob@example.com" })).status).toBe(201);
     expect(t.isMember("bob")).toBe(false);
     expect((await t.call("bob", "GET", "/invites")).body).toHaveLength(1);
+  });
+
+  it("grants only what the invitation says when it's accepted", async () => {
+    const t = await setup();
+    await t.call("alice", "POST", "/groups/g1/invites", { email: "bob@example.com", role: "owner" });
+    const [invite] = (await t.call("bob", "GET", "/invites")).body;
+    // Alice changes her mind about making Bob an owner after he has seen the invitation.
+    await t.call("alice", "POST", "/groups/g1/invites", { email: "bob@example.com", role: "member" });
+    expect((await t.call("bob", "POST", `/invites/${invite.id}/accept`)).body.myRole).toBe("member");
+
+    const created = await t.call("alice", "POST", "/groups/g1/invites", { email: "carol@example.com" });
+    await t.call("alice", "DELETE", `/groups/g1/invites/${created.body.id}`);
+    expect((await t.call("carol", "POST", `/invites/${created.body.id}/accept`)).status).toBe(404);
+    expect(t.isMember("carol")).toBe(false);
+  });
+
+  it("needs an email the identity provider verified", async () => {
+    const t = await setup();
+    t.db.prepare("UPDATE users SET email_verified = 0 WHERE id = 'bob'").run();
+    const created = await t.call("alice", "POST", "/groups/g1/invites", { email: "bob@example.com" });
+    expect((await t.call("bob", "GET", "/invites")).body).toEqual([]);
+    expect((await t.call("bob", "POST", `/invites/${created.body.id}/accept`)).status).toBe(404);
+    await t.call("bob", "POST", `/invites/${created.body.id}/decline`);
+    expect(t.isMember("bob")).toBe(false);
+    t.db.prepare("UPDATE users SET email_verified = 1 WHERE id = 'bob'").run();
+    expect((await t.call("bob", "GET", "/invites")).body).toHaveLength(1);
+  });
+
+  it("caps open invitations per group", async () => {
+    const t = await setup();
+    for (let i = 0; i < MAX_PENDING_INVITES; i++) {
+      expect((await t.call("alice", "POST", "/groups/g1/invites", { email: `p${i}@example.com` })).status).toBe(201);
+    }
+    expect((await t.call("alice", "POST", "/groups/g1/invites", { email: "one-more@example.com" })).status).toBe(400);
+    // Renewing one that's already open still works.
+    expect((await t.call("alice", "POST", "/groups/g1/invites", { email: "p0@example.com" })).status).toBe(201);
   });
 
   it("only lets owners (and admins) invite", async () => {

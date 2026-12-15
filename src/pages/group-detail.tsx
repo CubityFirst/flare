@@ -120,7 +120,7 @@ export function GroupDetailPage() {
               <CardTitle className="text-base">Your notifications</CardTitle>
               <CardDescription>
                 Muted groups still show up in your feed, but don't buzz your devices. Messages sent straight to you by
-                someone you only share muted groups with are muted too.
+                someone you only share muted groups with are muted too, unless they're an admin.
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-wrap items-center justify-between gap-4">

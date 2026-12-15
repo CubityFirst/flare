@@ -771,17 +771,18 @@ async function inviteMember(c: Ctx) {
   if ((pending?.n ?? 0) >= MAX_PENDING_INVITES) {
     fail(400, `A group can have at most ${MAX_PENDING_INVITES} open invitations. Cancel some first.`);
   }
-  // Inviting the same address again renews the invitation.
+  // Inviting the same address again renews the invitation. A decline stands, so re-inviting
+  // can't be used to keep putting an invitation in front of someone who said no.
+  const user = c.get("user");
   const row = await c.env.DB.prepare(
     `INSERT INTO group_invites (id, group_id, email, role, invited_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT (group_id, email) DO UPDATE SET role = excluded.role, invited_by = excluded.invited_by,
        created_at = excluded.created_at
-     RETURNING id`,
+     RETURNING *`,
   )
-    .bind(randomId(), g.id, input.email, input.role ?? "member", c.get("user").id, now)
-    .first<{ id: string }>();
-  const invite = await c.env.DB.prepare(`${INVITE_SELECT} WHERE i.id = ?`).bind(row!.id).first<InviteRow>();
-  return c.json(toInvite(invite!), 201);
+    .bind(randomId(), g.id, input.email, input.role ?? "member", user.id, now)
+    .first<Omit<InviteRow, "invited_by_name">>();
+  return c.json(toInvite({ ...row!, invited_by_name: user.name ?? user.email }), 201);
 }
 
 api.post("/groups/:id/invites", inviteMember);
@@ -807,19 +808,26 @@ interface MyInviteRow {
   invited_by_name: string | null;
 }
 
-/** Open invitations for the signed-in user's email address. */
+/**
+ * SQL matching the open invitations (alias `i`) addressed to a user: the user's email, which
+ * the identity provider must have verified, not expired and not declined. Bind with
+ * `openInviteArgs`.
+ */
+const OPEN_INVITE = `i.email = (SELECT email FROM users WHERE id = ? AND email_verified = 1)
+  AND i.created_at > ? AND i.declined_at IS NULL`;
+const openInviteArgs = (c: Ctx) => [c.get("user").id, Date.now() - INVITE_TTL];
+
+/** Open invitations for the signed-in user, leaving out groups they're already in. */
 async function myInvites(c: Ctx, id?: string) {
-  const user = c.get("user");
-  if (!user.email) return [];
   const { results } = await c.env.DB.prepare(
     `SELECT i.id, i.group_id, i.role, i.created_at, g.name AS group_name, g.slug AS group_slug,
             g.description AS group_description, COALESCE(u.name, u.email) AS invited_by_name
      FROM group_invites i JOIN groups g ON g.id = i.group_id LEFT JOIN users u ON u.id = i.invited_by
-     WHERE i.email = ? AND i.created_at > ? ${id ? "AND i.id = ?" : ""}
+     WHERE ${OPEN_INVITE} ${id ? "AND i.id = ?" : ""}
        AND NOT EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = i.group_id AND gm.user_id = ?)
      ORDER BY i.created_at DESC`,
   )
-    .bind(...[user.email, Date.now() - INVITE_TTL, ...(id ? [id] : []), user.id])
+    .bind(...openInviteArgs(c), ...(id ? [id] : []), c.get("user").id)
     .all<MyInviteRow>();
   return results;
 }
@@ -841,24 +849,34 @@ api.get("/invites", async (c) =>
 );
 
 api.post("/invites/:id/accept", async (c) => {
-  const [invite] = await myInvites(c, c.req.param("id"));
-  if (!invite) fail(404, "Invitation not found. It may have expired or been cancelled.");
-  await c.env.DB.batch([
+  const id = c.req.param("id");
+  const userId = c.get("user").id;
+  // Both statements re-check the invitation, so one cancelled or changed since it was shown
+  // grants nothing more than it says now.
+  const [, used] = await c.env.DB.batch<{ group_id: string }>([
     c.env.DB.prepare(
-      "INSERT INTO group_members (group_id, user_id, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-    ).bind(invite.group_id, c.get("user").id, invite.role, Date.now()),
-    c.env.DB.prepare("DELETE FROM group_invites WHERE id = ?").bind(invite.id),
+      `INSERT INTO group_members (group_id, user_id, role, created_at)
+       SELECT i.group_id, ?, i.role, ? FROM group_invites i WHERE i.id = ? AND ${OPEN_INVITE}
+       ON CONFLICT DO NOTHING`,
+    ).bind(userId, Date.now(), id, ...openInviteArgs(c)),
+    c.env.DB.prepare(`DELETE FROM group_invites AS i WHERE i.id = ? AND ${OPEN_INVITE} RETURNING group_id`).bind(
+      id,
+      ...openInviteArgs(c),
+    ),
   ]);
-  return c.json(toGroup(await loadGroup(c, invite.group_id, "member")));
+  const groupId = used?.results[0]?.group_id;
+  if (!groupId) fail(404, "Invitation not found. It may have expired or been cancelled.");
+  return c.json(toGroup(await loadGroup(c, groupId, "member")));
 });
 
+/**
+ * Declining hides the invitation from the invitee. The owners still see it as pending until it
+ * expires, the same as an invitation to an address with no account.
+ */
 api.post("/invites/:id/decline", async (c) => {
-  const user = c.get("user");
-  if (user.email) {
-    await c.env.DB.prepare("DELETE FROM group_invites WHERE id = ? AND email = ?")
-      .bind(c.req.param("id"), user.email)
-      .run();
-  }
+  await c.env.DB.prepare(`UPDATE group_invites AS i SET declined_at = ? WHERE i.id = ? AND ${OPEN_INVITE}`)
+    .bind(Date.now(), c.req.param("id"), ...openInviteArgs(c))
+    .run();
   return c.json({ ok: true });
 });
 

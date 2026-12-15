@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellOff, Check, ChevronRight, Mail, Plus, Users, X } from "lucide-react";
+import { BellOff, Check, ChevronRight, Mail, Plus, TriangleAlert, Users, X } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/page";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -125,6 +126,26 @@ function Invitations() {
   });
   const busy = accept.isPending || decline.isPending;
 
+  if (invites.isError) {
+    return (
+      <Alert className="mb-6">
+        <TriangleAlert />
+        <AlertTitle>Couldn't check for group invitations</AlertTitle>
+        <AlertDescription>
+          <p>{errorMessage(invites.error)}</p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="text-foreground"
+            disabled={invites.isFetching}
+            onClick={() => void invites.refetch()}
+          >
+            {invites.isFetching ? "Trying again…" : "Try again"}
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  }
   if (!invites.data?.length) return null;
   return (
     <section className="mb-6 space-y-3" aria-labelledby="invites-heading">
@@ -137,7 +158,7 @@ function Invitations() {
             <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <Mail className="size-4" />
             </div>
-            <div className="min-w-0 flex-1">
+            <div className="min-w-48 flex-1">
               <p className="flex items-center gap-2 text-sm font-medium">
                 <span className="wrap-anywhere">{inv.groupName}</span>
                 {inv.role === "owner" && <Badge variant="secondary">As owner</Badge>}
@@ -151,7 +172,7 @@ function Invitations() {
                 Members of a group can notify you, and message you directly.
               </p>
             </div>
-            <div className="flex gap-2">
+            <div className="ml-auto flex gap-2">
               <Button size="sm" variant="outline" disabled={busy} onClick={() => decline.mutate(inv.id)}>
                 <X /> Decline
               </Button>
