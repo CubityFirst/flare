@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { BUILTIN_SOUNDS } from "@shared/sounds";
-import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, MAX_PUSHOVER_BYTES, type UserRow } from "../lib/context";
+import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, MAX_PUSHOVER_BYTES, type UserRow, withEffectiveRole } from "../lib/context";
 import { sha256Hex } from "../lib/encoding";
 import { cancelReceipt, getReceipt, toReceipt } from "../lib/receipts";
 import { sendMessage } from "../lib/send";
@@ -64,9 +64,11 @@ async function authenticateKey(c: Ctx, body?: Record<string, unknown>, { queryTo
     created_at: row.u_created_at,
     last_login_at: row.last_login_at,
   };
+  // An admin's key only has admin reach while their sign-in is recent (see ADMIN_FRESH_FOR).
+  const effective = withEffectiveRole(user, now);
   c.set("app", app);
-  c.set("user", user);
-  return { app, user };
+  c.set("user", effective);
+  return { app, user: effective };
 }
 
 export const v1 = new Hono<AppEnv>();

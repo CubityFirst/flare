@@ -15,7 +15,19 @@ import type {
   User,
 } from "@shared/types";
 import { z } from "zod";
-import { type AppEnv, type AppRow, type Ctx, fail, jsonBody, mediaType, parse, parseForm, readBodyLimited, type UserRow } from "../lib/context";
+import {
+  type AppEnv,
+  type AppRow,
+  type Ctx,
+  fail,
+  jsonBody,
+  mediaType,
+  parse,
+  parseForm,
+  readBodyLimited,
+  type UserRow,
+  withEffectiveRole,
+} from "../lib/context";
 import { randomId, sha256Hex } from "../lib/encoding";
 import { oidcConfigured } from "../lib/oidc";
 import { acknowledgeReceipt, type ReceiptRow, toReceipt } from "../lib/receipts";
@@ -861,7 +873,7 @@ api.get("/admin/users", async (c) => {
             (SELECT COUNT(*) FROM apps a WHERE a.user_id = u.id) AS app_count
      FROM users u ORDER BY u.status = 'pending' DESC, u.created_at DESC`,
   ).all<UserRow & { device_count: number; app_count: number }>();
-  return c.json(results.map((u) => ({ ...toUser(u), deviceCount: u.device_count, appCount: u.app_count })));
+  return c.json(results.map((u) => ({ ...toUser(withEffectiveRole(u)), deviceCount: u.device_count, appCount: u.app_count })));
 });
 
 api.patch("/admin/users/:id", async (c) => {
@@ -878,5 +890,5 @@ api.patch("/admin/users/:id", async (c) => {
   if (row.status === "disabled") {
     await c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id).run();
   }
-  return c.json(toUser(row));
+  return c.json(toUser(withEffectiveRole(row)));
 });
