@@ -142,6 +142,12 @@ function UserMenu() {
         </SidebarMenuButton>
       </DropdownMenuTrigger>
       <DropdownMenuContent side="top" align="start" className="w-(--radix-dropdown-menu-trigger-width) min-w-56">
+        {/* The collapsed rail shows only the avatar, so name the account here too. */}
+        <DropdownMenuLabel className="grid max-w-64 gap-0.5">
+          <span className="truncate text-sm text-foreground">{user.name ?? user.email}</span>
+          {user.name && user.email && <span className="truncate font-normal">{user.email}</span>}
+        </DropdownMenuLabel>
+        <DropdownMenuSeparator />
         <DropdownMenuLabel>Theme</DropdownMenuLabel>
         <DropdownMenuRadioGroup value={theme} onValueChange={setTheme}>
           <DropdownMenuRadioItem value="system">
@@ -214,9 +220,12 @@ function AppSidebar() {
 
 /** Bottom tab bar for phones. "More" opens the sidebar as a sheet. */
 function MobileTabBar() {
+  const location = useLocation();
   const { setOpenMobile } = useSidebar();
   const unread = useUnreadCount();
   const tab = "flex flex-1 flex-col items-center gap-0.5 py-2 text-[11px] font-medium text-muted-foreground";
+  // Pages reached through the sheet have no tab of their own, so "More" stands in for them.
+  const inMore = [...MANAGE_NAV.map((item) => item.to), "/admin"].some((to) => location.pathname.startsWith(to));
   return (
     <nav className="fixed inset-x-0 bottom-0 z-20 flex border-t bg-background/95 pb-safe backdrop-blur md:hidden">
       {MAIN_NAV.map((item) => (
@@ -235,7 +244,7 @@ function MobileTabBar() {
           {item.label}
         </NavLink>
       ))}
-      <button type="button" className={tab} onClick={() => setOpenMobile(true)}>
+      <button type="button" className={cn(tab, inMore && "text-primary")} onClick={() => setOpenMobile(true)}>
         <Menu className="size-5" />
         More
       </button>
