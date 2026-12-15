@@ -161,8 +161,8 @@ curl -X POST ${origin}/api/v1/receipts/$RECEIPT/cancel -H "Authorization: Bearer
         <section className="space-y-3">
           <h2 className="text-lg font-semibold">Limits</h2>
           <p className="text-muted-foreground">
-            Each account can make {USER_REQUESTS_PER_MINUTE} requests a minute with its API keys and sends, however many keys
-            it has. Past that, requests get a <code>429</code> until the minute is up.
+            Each account can send {USER_REQUESTS_PER_MINUTE} messages a minute, however many API keys it has. Past that, sends
+            get a <code>429</code> until the minute is up. Checking and cancelling receipts don't count.
           </p>
           <p className="text-muted-foreground">
             Urgent alerts only repeat while there are fewer than {MAX_REPEATING_PER_APP} repeating alerts from the same app,{" "}

@@ -36,7 +36,6 @@ async function authenticateKey(c: Ctx, body?: Record<string, unknown>, { queryTo
     .bind(await sha256Hex(key))
     .first<AppRow & { key_id: string; last_used_at: number | null; u_id: string; u_name: string | null; u_created_at: number } & Omit<UserRow, "id" | "name" | "created_at">>();
   if (!row) fail(401, "Invalid API key");
-  await limitUser(c.env, row.u_id);
   if (row.status !== "active") fail(403, "The owner of this API key is not active");
 
   const now = Date.now();
@@ -78,6 +77,8 @@ export const v1 = new Hono<AppEnv>();
 v1.post("/messages", async (c) => {
   const body = await flexibleBody(c);
   const { app, user } = await authenticateKey(c, body);
+  // Only sends count: receipt polling and cancelling must never be blocked by a busy sender.
+  await limitUser(c.env, user.id);
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, body);
   return c.json(res, 201);
 });
@@ -135,6 +136,8 @@ pushoverCompat.onError((err, c) => {
 pushoverCompat.post("/messages.json", async (c) => {
   const body = await flexibleBody(c, MAX_PUSHOVER_BYTES);
   const { app, user } = await authenticateKey(c, body);
+  // Only sends count: receipt polling and cancelling must never be blocked by a busy sender.
+  await limitUser(c.env, user.id);
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, body);
   return c.json({
     status: 1,

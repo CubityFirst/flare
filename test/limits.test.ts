@@ -11,6 +11,7 @@ import {
   MAX_REPEATING_PER_APP,
   MAX_REPEATING_PER_RECIPIENT,
   MAX_REPEATING_PER_SENDER,
+  insertReceiptStatement,
 } from "../worker/lib/limits";
 import { sendMessage } from "../worker/lib/send";
 import { pushoverCompat, v1 } from "../worker/routes/v1";
@@ -44,20 +45,36 @@ const keyDb = {
   }),
 };
 
+const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
+
+/** Sends a message through the v1 API. The fake database fails past the limiter, which is fine here. */
+function send(env: Env, key = "key") {
+  return v1.request(
+    "/messages",
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify({ message: "hi" }),
+    },
+    env,
+    ctx,
+  );
+}
+
 describe("per-account rate limit", () => {
   it("answers 429 once the key's owner passes the limit", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const env = { DB: keyDb, SEND_LIMIT: limiter(2) } as unknown as Env;
-    const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
-    const get = () => v1.request("/me", { headers: { authorization: "Bearer key" } }, env, ctx);
-    expect((await get()).status).toBe(200);
-    expect((await get()).status).toBe(200);
-    const res = await get();
+    expect((await send(env)).status).not.toBe(429);
+    expect((await send(env)).status).not.toBe(429);
+    const res = await send(env);
     expect(res.status).toBe(429);
+    // The main app's error handler turns this into {"error": ...}; the sub-app alone answers in text.
+    expect(await res.text()).toMatch(/Too many requests/);
   });
 
   it("answers in Pushover's error format on the Pushover endpoint", async () => {
     const env = { DB: keyDb, SEND_LIMIT: limiter(0) } as unknown as Env;
-    const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
     const res = await pushoverCompat.request(
       "/messages.json",
       { method: "POST", body: new URLSearchParams({ token: "key", user: "me", message: "hi" }) },
@@ -71,23 +88,28 @@ describe("per-account rate limit", () => {
   });
 
   it("counts every key of the same owner together", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
     const seen: string[] = [];
     const env = {
       DB: keyDb,
       SEND_LIMIT: { limit: async ({ key }: { key: string }) => (seen.push(key), { success: true }) },
     } as unknown as Env;
-    const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
-    await v1.request("/me", { headers: { authorization: "Bearer key-one" } }, env, ctx);
-    await v1.request("/me", { headers: { authorization: "Bearer key-two" } }, env, ctx);
+    await send(env, "key-one");
+    await send(env, "key-two");
     expect(seen).toEqual(["user:u1", "user:u1"]);
+  });
+
+  it("doesn't count reading the API, so polling receipts can't block sends", async () => {
+    const env = { DB: keyDb, SEND_LIMIT: limiter(0) } as unknown as Env;
+    const res = await v1.request("/me", { headers: { authorization: "Bearer key" } }, env, ctx);
+    expect(res.status).toBe(200);
   });
 
   it("lets requests through when the limiter itself fails", async () => {
     const broken = { limit: async () => Promise.reject(new Error("down")) };
     const env = { DB: keyDb, SEND_LIMIT: broken } as unknown as Env;
-    const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
     vi.spyOn(console, "error").mockImplementation(() => {});
-    expect((await v1.request("/me", { headers: { authorization: "Bearer key" } }, env, ctx)).status).toBe(200);
+    expect((await send(env)).status).not.toBe(429);
   });
 });
 
@@ -137,8 +159,6 @@ function sqliteEnv() {
   } as unknown as Env;
   return { db, env, started };
 }
-
-const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
 
 function user(id: string): UserRow {
   return { id, oidc_iss: "i", oidc_sub: id, email: `${id}@example.com`, name: id, picture: null, role: "user", status: "active", created_at: 0, last_login_at: Date.now() };
@@ -217,6 +237,18 @@ describe("caps on repeating urgent alerts", () => {
     // Bob got those only in his feed, so a direct alert to him still repeats.
     const direct = await t.urgent("alice", t.app("a2", "alice"), "user:bob@example.com");
     expect(direct.warning).toBeUndefined();
+  });
+
+  it("counts from the repeating-receipts index, not from history", () => {
+    const t = setup();
+    let sql = "";
+    const capture = { DB: { prepare: (q: string) => ((sql = q), { bind: () => ({}) }) } } as unknown as Env;
+    insertReceiptStatement(capture, { id: "r", messageId: "m", senderId: "s", appId: "a", retry: 60, expireAt: 1, callback: null, now: 0 });
+    const plan = (t.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(15).fill(0)) as { detail: string }[]).map((r) => r.detail);
+    const receiptScans = plan.filter((d) => / r\b/.test(d) && /receipts|\br\b/.test(d));
+    expect(receiptScans.length).toBeGreaterThanOrEqual(3);
+    expect(receiptScans.every((d) => d.includes("receipts_repeating"))).toBe(true);
+    expect(plan.some((d) => /SCAN m\b|SCAN messages/.test(d))).toBe(false);
   });
 
   it("stops repeating at the per-sender cap across apps", async () => {

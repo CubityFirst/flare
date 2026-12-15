@@ -5,9 +5,9 @@
  */
 
 /**
- * Requests per account per minute, across all its API keys and its sends from the web and the
- * app (SEND_LIMIT binding). Counting per account rather than per key means creating more keys
- * doesn't raise the limit.
+ * Messages an account can send per minute, across all its API keys, the web and the app
+ * (SEND_LIMIT binding). Counting per account rather than per key means creating more keys
+ * doesn't raise the limit. Receipt polling and cancelling aren't counted.
  */
 export const USER_REQUESTS_PER_MINUTE = 120;
 /** App sign-in token exchanges per IP address per minute (TOKEN_LIMIT binding). */

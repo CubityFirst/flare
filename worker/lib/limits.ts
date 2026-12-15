@@ -26,14 +26,11 @@ async function allowed(limiter: Limiter | undefined, key: string): Promise<boole
   }
 }
 
-/**
- * Fails with 429 when an account has made too many API-key requests and sends in the last
- * minute. `userId` is the key's owner, or the signed-in sender.
- */
+/** Fails with 429 when an account has sent too many messages in the last minute. */
 export async function limitUser(env: Env, userId: string) {
   // Optional at runtime: tests and local tools may run without the binding.
   if (!(await allowed(env.SEND_LIMIT as Limiter | undefined, `user:${userId}`))) {
-    fail(429, `Too many requests: an account can make ${USER_REQUESTS_PER_MINUTE} a minute with its API keys and sends`);
+    fail(429, `Too many requests: an account can send ${USER_REQUESTS_PER_MINUTE} messages a minute`);
   }
 }
 
@@ -65,19 +62,24 @@ export function insertReceiptStatement(
     now: number;
   },
 ): D1PreparedStatement {
-  // An alert counts while it can still repeat. The new message's own receipt doesn't exist yet.
-  const active = `r.retry_seconds > 0 AND r.acknowledged_at IS NULL AND r.cancelled_at IS NULL
-    AND r.expired_at IS NULL AND r.expire_at > ?`;
+  // An alert counts while it can still repeat. Every count starts from those receipts, which
+  // the receipts_repeating partial index (migrations/0004) covers, so the cost depends on how
+  // many alerts are repeating, not on history. CROSS JOIN makes SQLite keep that order rather
+  // than walk an app's or a user's whole history. The new message's own receipt doesn't exist yet.
+  const repeating = `SELECT r.message_id FROM receipts r
+    WHERE r.retry_seconds > 0 AND r.acknowledged_at IS NULL AND r.cancelled_at IS NULL
+      AND r.expired_at IS NULL AND r.expire_at > ?`;
   return env.DB.prepare(
     `INSERT INTO receipts (id, message_id, retry_seconds, expire_at, callback_url, created_at, last_sent_at)
      VALUES (?, ?, CASE WHEN
-       (? IS NULL OR (SELECT COUNT(*) FROM receipts r JOIN messages m ON m.id = r.message_id
-                      WHERE m.app_id = ? AND ${active}) < ${MAX_REPEATING_PER_APP})
-       AND (SELECT COUNT(*) FROM receipts r JOIN messages m ON m.id = r.message_id
-            WHERE m.sender_user_id = ? AND ${active}) < ${MAX_REPEATING_PER_SENDER}
+       (? IS NULL OR (SELECT COUNT(*) FROM (${repeating}) a CROSS JOIN messages m ON m.id = a.message_id
+                      WHERE m.app_id = ?) < ${MAX_REPEATING_PER_APP})
+       AND (SELECT COUNT(*) FROM (${repeating}) a CROSS JOIN messages m ON m.id = a.message_id
+            WHERE m.sender_user_id = ?) < ${MAX_REPEATING_PER_SENDER}
        AND NOT EXISTS (
-         SELECT 1 FROM receipts r JOIN messages m ON m.id = r.message_id JOIN deliveries d ON d.message_id = r.message_id
-         WHERE m.sender_user_id = ? AND d.notify = 1 AND ${active}
+         SELECT 1 FROM (${repeating}) a CROSS JOIN messages m ON m.id = a.message_id
+           CROSS JOIN deliveries d ON d.message_id = a.message_id
+         WHERE m.sender_user_id = ? AND d.notify = 1
            AND d.user_id IN (SELECT user_id FROM deliveries WHERE message_id = ? AND notify = 1)
          GROUP BY d.user_id HAVING COUNT(*) >= ${MAX_REPEATING_PER_RECIPIENT})
      THEN ? ELSE 0 END, ?, ?, ?, ?)
@@ -86,12 +88,12 @@ export function insertReceiptStatement(
     r.id,
     r.messageId,
     r.appId,
+    r.now,
     r.appId,
     r.now,
     r.senderId,
     r.now,
     r.senderId,
-    r.now,
     r.messageId,
     r.retry,
     r.expireAt,
