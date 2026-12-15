@@ -1,6 +1,6 @@
 import type { Priority, PushPayload } from "@shared/types";
-import { fcmConfigured, sendFcm } from "./fcm";
-import { sendWebPush, type Urgency, type VapidKeys } from "./webpush";
+import { fcmConfigured, fitPayload, sendFcm } from "./fcm";
+import { MAX_PLAINTEXT_BYTES, sendWebPush, type Urgency, type VapidKeys } from "./webpush";
 
 export function vapidKeys(env: Env): VapidKeys | null {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return null;
@@ -39,7 +39,10 @@ function stripHtml(s: string) {
 }
 
 function truncate(s: string, n: number) {
-  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+  if (s.length <= n) return s;
+  // Don't leave half of a surrogate pair (an emoji) before the ellipsis.
+  const end = /[\uD800-\uDBFF]/.test(s[n - 2] ?? "") ? n - 2 : n - 1;
+  return `${s.slice(0, end)}…`;
 }
 
 export function buildPushContent(m: {
@@ -119,7 +122,7 @@ export async function pushToTargets(
         return { device: d, result: r };
       }
       const r = vapid
-        ? await sendWebPush(d, JSON.stringify(payload), vapid, {
+        ? await sendWebPush(d, fitPayload(payload, MAX_PLAINTEXT_BYTES), vapid, {
             ttl: opts.ttl,
             urgency: urgencyFor(content.priority),
             topic: opts.topic,
