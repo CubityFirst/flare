@@ -109,11 +109,15 @@ function errorPage(c: Ctx, message: string, status: 400 | 403 | 500 | 503 = 400)
 // ---------------------------------------------------------------------------
 // Android app sign-in. The app opens /auth/login?mobile=<PKCE challenge> in a browser tab,
 // the usual OIDC flow runs against Flare's registered callback, and the callback hands a
-// one-time code back to the app at flare://auth. The app then trades the code plus its PKCE
-// verifier for a bearer session at /auth/mobile/token, so another app that grabs the
-// flare:// link can't use the code.
+// one-time code back to the app. The app then trades the code plus its PKCE verifier for a
+// bearer session at /auth/mobile/token.
+//
+// The hand-off is an Android App Link, https://<domain>/auth/app?code=…, which Android only
+// opens in an app whose signing certificate this domain lists in /.well-known/assetlinks.json.
+// So another app can't receive the code by claiming the link, as it could with a custom
+// scheme. Only local development (an http:// APP_URL, where App Links can't work) still uses
+// flare://auth.
 
-const MOBILE_REDIRECT = "flare://auth";
 const MOBILE_CODE_TTL = 5 * 60 * 1000;
 const challengeRe = /^[A-Za-z0-9_-]{43}$/;
 
@@ -121,23 +125,65 @@ function mobileChallenge(value: string | undefined | null): string | null {
   return value && challengeRe.test(value) ? value : null;
 }
 
-async function mobileHandoff(c: Ctx, userId: string, challenge: string, idToken: string | null) {
-  const code = b64urlEncode(randomBytes(32));
-  await c.env.DB.prepare("INSERT INTO mobile_codes (id, user_id, challenge, id_token, expires_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(await sha256Hex(code), userId, challenge, idToken, Date.now() + MOBILE_CODE_TTL)
-    .run();
-  const target = `${MOBILE_REDIRECT}?code=${code}`;
-  // A page rather than a redirect: browsers may refuse to open an app from a redirect, but a
-  // tap on the button always works.
+const codeRe = /^[A-Za-z0-9_-]{43}$/;
+
+/** Where the browser hands a finished sign-in back to the app. */
+export function mobileRedirect(env: Env): string {
+  return env.APP_URL.startsWith("https://") ? new URL("/auth/app", env.APP_URL).href : "flare://auth";
+}
+
+/** A page with one button that opens the app. The code is in the URL, so nothing else may load. */
+function returnToAppPage(c: Ctx, target: string, opts: { auto: boolean }) {
+  c.header("Cache-Control", "no-store");
+  c.header("Referrer-Policy", "no-referrer");
   return c.html(
     html`<!doctype html><meta name="viewport" content="width=device-width" /><title>Back to Flare</title>
       <body style="font-family:system-ui;max-width:24rem;margin:4rem auto;padding:0 1rem;text-align:center">
         <h1 style="font-size:1.25rem">Signed in</h1>
         <p><a id="go" href="${target}" style="display:inline-block;padding:.75rem 1.25rem;border-radius:.5rem;background:#111;color:#fff;text-decoration:none">Return to the Flare app</a></p>
-        <script>location.replace(document.getElementById("go").href);</script>
+        ${opts.auto
+          ? html`<script>location.replace(document.getElementById("go").href);</script>`
+          : html`<p style="color:#666;font-size:.9rem">If the button doesn't open the app, this copy of the app can't take sign-ins from this server. Install a current release of Flare, then sign in again.</p>`}
       </body>`,
   );
 }
+
+async function mobileHandoff(c: Ctx, userId: string, challenge: string, idToken: string | null) {
+  const code = b64urlEncode(randomBytes(32));
+  await c.env.DB.prepare("INSERT INTO mobile_codes (id, user_id, challenge, id_token, expires_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(await sha256Hex(code), userId, challenge, idToken, Date.now() + MOBILE_CODE_TTL)
+    .run();
+  const target = `${mobileRedirect(c.env)}?code=${code}`;
+  if (target.startsWith("https://")) {
+    // The sign-in form's submit started this chain of redirects, and Chrome hands an App Link
+    // reached that way to the app. If it doesn't, /auth/app sends the tab on to a button.
+    c.header("Cache-Control", "no-store");
+    return c.redirect(target, 302);
+  }
+  // A page rather than a redirect: browsers may refuse to open an app from a redirect, but a
+  // tap on the button always works.
+  return returnToAppPage(c, target, { auto: true });
+}
+
+/**
+ * The App Link. Android normally opens it in the app, so the Worker only sees it when that
+ * didn't happen. The button can't be on this page: Chrome keeps a link in the tab when it goes
+ * to a page the same apps handle as the current one, so a link from here back to /auth/app
+ * would just reload it. From /auth/return, which the app doesn't handle, a tap opens the app.
+ */
+auth.get("/app", (c) => {
+  const code = c.req.query("code") ?? "";
+  if (!codeRe.test(code)) return errorPage(c, "This sign-in link is incomplete. Please sign in again from the app.");
+  c.header("Cache-Control", "no-store");
+  c.header("Referrer-Policy", "no-referrer");
+  return c.redirect(`/auth/return?code=${code}`, 302);
+});
+
+auth.get("/return", (c) => {
+  const code = c.req.query("code") ?? "";
+  if (!codeRe.test(code)) return errorPage(c, "This sign-in link is incomplete. Please sign in again from the app.");
+  return returnToAppPage(c, `${mobileRedirect(c.env)}?code=${code}`, { auto: false });
+});
 
 const b64urlSha256 = async (s: string) => b64urlEncode(await crypto.subtle.digest("SHA-256", utf8(s)));
 
