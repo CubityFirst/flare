@@ -37,6 +37,21 @@ export type AppEnv = {
 
 export type Ctx = Context<AppEnv>;
 
+/**
+ * Admin rights come from the provider's `roles` claim, which Flare only sees at sign-in, and
+ * the provider has no refresh tokens to re-check it with later. So the stored `admin` role only
+ * counts for this long after the user's last sign-in; after that they act as a normal user until
+ * they sign in again, which re-reads the claim. This bounds how long a role removed at the
+ * provider keeps working, including through the user's API keys and long-lived app session.
+ */
+export const ADMIN_FRESH_FOR = 30 * 24 * 3600 * 1000;
+
+/** `user` with the role they can act with now (see ADMIN_FRESH_FOR). */
+export function withEffectiveRole<T extends Pick<UserRow, "role" | "last_login_at">>(user: T, now = Date.now()): T {
+  if (user.role !== "admin" || (user.last_login_at ?? 0) > now - ADMIN_FRESH_FOR) return user;
+  return { ...user, role: "user" };
+}
+
 export function fail(status: ContentfulStatusCode, message: string): never {
   throw new HTTPException(status, { message });
 }

@@ -1,5 +1,5 @@
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import type { Ctx, UserRow } from "./context";
+import { type Ctx, type UserRow, withEffectiveRole } from "./context";
 import { b64urlEncode, randomBytes, sha256Hex } from "./encoding";
 
 export const SESSION_COOKIE = "flare_session";
@@ -12,6 +12,14 @@ const RENEW_WITHIN = 15 * 24 * 3600 * 1000;
  */
 const MOBILE_TTL = 365 * 24 * 3600 * 1000;
 const MOBILE_RENEW_WITHIN = 300 * 24 * 3600 * 1000;
+/**
+ * However much a session is used, it ends this long after sign-in. Signing in again is the only
+ * time Flare hears from the provider (it offers no refresh tokens), so this is what makes a user
+ * removed or blocked there lose access to Flare. The provider's own session usually makes the
+ * web sign-in a single click.
+ */
+export const WEB_MAX_AGE = 30 * 24 * 3600 * 1000;
+export const MOBILE_MAX_AGE = 365 * 24 * 3600 * 1000;
 
 function secure(c: Ctx) {
   return new URL(c.req.url).protocol === "https:";
@@ -71,34 +79,43 @@ export async function loadSessionUser(c: Ctx): Promise<UserRow | null> {
   if (!token) return null;
   const id = await sha256Hex(token);
   const row = await c.env.DB.prepare(
-    `SELECT u.*, s.expires_at AS session_expires_at, s.kind AS session_kind FROM sessions s JOIN users u ON u.id = s.user_id
+    `SELECT u.*, s.created_at AS session_created_at, s.expires_at AS session_expires_at, s.kind AS session_kind
+     FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.id = ? AND s.expires_at > ?`,
   )
     .bind(id, Date.now())
-    .first<UserRow & { session_expires_at: number; session_kind: string }>();
+    .first<UserRow & { session_created_at: number; session_expires_at: number; session_kind: string }>();
   if (!row) return null;
   // A bearer token only works for an app session, and the app's token never works as a cookie.
   const mobile = row.session_kind === "mobile";
   if (mobile !== Boolean(bearer)) return null;
 
-  // Sliding expiry.
-  if (row.session_expires_at - Date.now() < (mobile ? MOBILE_RENEW_WITHIN : RENEW_WITHIN)) {
-    const expires = Date.now() + (mobile ? MOBILE_TTL : SESSION_TTL);
-    c.executionCtx.waitUntil(
-      c.env.DB.prepare("UPDATE sessions SET expires_at = ? WHERE id = ?").bind(expires, id).run(),
-    );
-    if (!mobile) {
-      setCookie(c, SESSION_COOKIE, token, {
-        httpOnly: true,
-        secure: secure(c),
-        sameSite: "Lax",
-        path: "/",
-        maxAge: SESSION_TTL / 1000,
-      });
+  const now = Date.now();
+  // A session that outlived its maximum age ends, even if it was renewed (sessions created
+  // before the cap existed may have been renewed past it).
+  const hardExpiry = row.session_created_at + (mobile ? MOBILE_MAX_AGE : WEB_MAX_AGE);
+  if (now >= hardExpiry) return null;
+
+  // Sliding expiry, up to the maximum age.
+  if (row.session_expires_at - now < (mobile ? MOBILE_RENEW_WITHIN : RENEW_WITHIN)) {
+    const expires = Math.min(now + (mobile ? MOBILE_TTL : SESSION_TTL), hardExpiry);
+    if (expires > row.session_expires_at) {
+      c.executionCtx.waitUntil(
+        c.env.DB.prepare("UPDATE sessions SET expires_at = ? WHERE id = ?").bind(expires, id).run(),
+      );
+      if (!mobile) {
+        setCookie(c, SESSION_COOKIE, token, {
+          httpOnly: true,
+          secure: secure(c),
+          sameSite: "Lax",
+          path: "/",
+          maxAge: Math.floor((expires - now) / 1000),
+        });
+      }
     }
   }
-  const { session_expires_at: _, session_kind: __, ...user } = row;
-  return user;
+  const { session_created_at: _c, session_expires_at: _e, session_kind: _k, ...user } = row;
+  return withEffectiveRole(user, now);
 }
 
 /** Ends the current session and returns its ID token (for the provider's logout), if any. */
