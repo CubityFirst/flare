@@ -44,8 +44,8 @@ const keyDb = {
   }),
 };
 
-describe("API key rate limit", () => {
-  it("answers 429 once a key passes its limit", async () => {
+describe("per-account rate limit", () => {
+  it("answers 429 once the key's owner passes the limit", async () => {
     const env = { DB: keyDb, SEND_LIMIT: limiter(2) } as unknown as Env;
     const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
     const get = () => v1.request("/me", { headers: { authorization: "Bearer key" } }, env, ctx);
@@ -68,6 +68,18 @@ describe("API key rate limit", () => {
     const body = (await res.json()) as { status: number; errors: string[] };
     expect(body.status).toBe(0);
     expect(body.errors[0]).toMatch(/Too many requests/);
+  });
+
+  it("counts every key of the same owner together", async () => {
+    const seen: string[] = [];
+    const env = {
+      DB: keyDb,
+      SEND_LIMIT: { limit: async ({ key }: { key: string }) => (seen.push(key), { success: true }) },
+    } as unknown as Env;
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
+    await v1.request("/me", { headers: { authorization: "Bearer key-one" } }, env, ctx);
+    await v1.request("/me", { headers: { authorization: "Bearer key-two" } }, env, ctx);
+    expect(seen).toEqual(["user:u1", "user:u1"]);
   });
 
   it("lets requests through when the limiter itself fails", async () => {

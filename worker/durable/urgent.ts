@@ -57,7 +57,8 @@ export class UrgentAlert extends DurableObject<Env> {
         }
       >();
 
-    if (!r || r.acknowledged_at || r.cancelled_at || r.expired_at) return this.stop();
+    // retry_seconds = 0 marks an alert that was sent once without repeating (worker/lib/limits.ts).
+    if (!r || r.acknowledged_at || r.cancelled_at || r.expired_at || r.retry_seconds <= 0) return this.stop();
 
     const now = Date.now();
     if (now >= r.expire_at) {

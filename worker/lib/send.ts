@@ -233,7 +233,9 @@ export async function sendMessage(
     });
     ctx.waitUntil(
       pushToTargets(env, targets, content, {
-        ttl: isUrgent ? Math.min(retry * 2, 3600) : input.ttl,
+        // A repeating alert is re-sent soon anyway; one that won't repeat should wait for an
+        // offline phone until the alert expires.
+        ttl: isUrgent ? (repeats ? Math.min(retry * 2, 3600) : Math.ceil((expireAt - now) / 1000)) : input.ttl,
         topic: receiptId ?? undefined,
       }).catch((e) => console.error("push fan-out failed", e)),
     );

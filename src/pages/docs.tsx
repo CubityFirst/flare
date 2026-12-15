@@ -4,7 +4,7 @@ import { PageHeader } from "@/components/page";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  KEY_REQUESTS_PER_MINUTE,
+  USER_REQUESTS_PER_MINUTE,
   MAX_REPEATING_PER_APP,
   MAX_REPEATING_PER_RECIPIENT,
   MAX_REPEATING_PER_SENDER,
@@ -161,8 +161,8 @@ curl -X POST ${origin}/api/v1/receipts/$RECEIPT/cancel -H "Authorization: Bearer
         <section className="space-y-3">
           <h2 className="text-lg font-semibold">Limits</h2>
           <p className="text-muted-foreground">
-            Each API key can make {KEY_REQUESTS_PER_MINUTE} requests a minute. Past that, requests get a <code>429</code> until
-            the minute is up.
+            Each account can make {USER_REQUESTS_PER_MINUTE} requests a minute with its API keys and sends, however many keys
+            it has. Past that, requests get a <code>429</code> until the minute is up.
           </p>
           <p className="text-muted-foreground">
             Urgent alerts only repeat while there are fewer than {MAX_REPEATING_PER_APP} repeating alerts from the same app,{" "}

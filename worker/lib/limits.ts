@@ -1,5 +1,5 @@
 import {
-  KEY_REQUESTS_PER_MINUTE,
+  USER_REQUESTS_PER_MINUTE,
   MAX_REPEATING_PER_APP,
   MAX_REPEATING_PER_RECIPIENT,
   MAX_REPEATING_PER_SENDER,
@@ -26,17 +26,20 @@ async function allowed(limiter: Limiter | undefined, key: string): Promise<boole
   }
 }
 
-/** Fails with 429 when an API key has made too many requests in the last minute. */
-export async function limitApiKey(env: Env, keyId: string) {
-  const limiter = (env as Env & { SEND_LIMIT?: Limiter }).SEND_LIMIT;
-  if (!(await allowed(limiter, `key:${keyId}`))) {
-    fail(429, `Too many requests: an API key can make ${KEY_REQUESTS_PER_MINUTE} per minute`);
+/**
+ * Fails with 429 when an account has made too many API-key requests and sends in the last
+ * minute. `userId` is the key's owner, or the signed-in sender.
+ */
+export async function limitUser(env: Env, userId: string) {
+  // Optional at runtime: tests and local tools may run without the binding.
+  if (!(await allowed(env.SEND_LIMIT as Limiter | undefined, `user:${userId}`))) {
+    fail(429, `Too many requests: an account can make ${USER_REQUESTS_PER_MINUTE} a minute with its API keys and sends`);
   }
 }
 
 /** Whether this IP address may exchange another app sign-in code right now. */
 export function allowTokenExchange(env: Env, ip: string): Promise<boolean> {
-  return allowed((env as Env & { TOKEN_LIMIT?: Limiter }).TOKEN_LIMIT, `ip:${ip}`);
+  return allowed(env.TOKEN_LIMIT as Limiter | undefined, `ip:${ip}`);
 }
 
 /**

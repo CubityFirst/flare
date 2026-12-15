@@ -4,8 +4,12 @@
  * runaway loop. The request rates must match the rate-limit bindings in cloudflare.config.ts.
  */
 
-/** API-key requests per key per minute (SEND_LIMIT binding). */
-export const KEY_REQUESTS_PER_MINUTE = 120;
+/**
+ * Requests per account per minute, across all its API keys and its sends from the web and the
+ * app (SEND_LIMIT binding). Counting per account rather than per key means creating more keys
+ * doesn't raise the limit.
+ */
+export const USER_REQUESTS_PER_MINUTE = 120;
 /** App sign-in token exchanges per IP address per minute (TOKEN_LIMIT binding). */
 export const TOKEN_REQUESTS_PER_MINUTE = 10;
 
