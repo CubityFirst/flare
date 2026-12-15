@@ -202,13 +202,15 @@ export async function sendMessage(
   if (receiptId) {
     // Over a cap on repeating alerts, the receipt gets retry_seconds = 0: the alert goes out once
     // and can be acknowledged, but doesn't repeat. Decided inside this batch (see limits.ts).
+    // An alert that notifies nobody (everyone muted it) has nothing to repeat, so it never does
+    // and doesn't take up a place under the caps.
     stmts.push(
       insertReceiptStatement(env, {
         id: receiptId,
         messageId,
         senderId: sender.id,
         appId: app?.id ?? null,
-        retry,
+        retry: targets.length ? retry : 0,
         expireAt,
         callback: input.callback ?? null,
         now,
@@ -250,6 +252,6 @@ export async function sendMessage(
     id: messageId,
     recipients: recipients.size,
     ...(receiptId ? { receipt: receiptId } : {}),
-    ...(receiptId && !repeats ? { warning: NOT_REPEATING_WARNING } : {}),
+    ...(receiptId && targets.length && !repeats ? { warning: NOT_REPEATING_WARNING } : {}),
   };
 }

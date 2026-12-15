@@ -239,6 +239,21 @@ describe("caps on repeating urgent alerts", () => {
     expect(direct.warning).toBeUndefined();
   });
 
+  it("doesn't repeat an alert that notifies nobody, or count it against the caps", async () => {
+    const t = setup();
+    t.db.prepare("UPDATE group_members SET muted = 1").run();
+    const a = t.app("a1", "alice");
+    for (let i = 0; i < MAX_REPEATING_PER_APP; i++) {
+      const r = await t.urgent("alice", a, "group:oncall");
+      expect(r.receipt).toBeTruthy();
+      expect(r.warning).toBeUndefined();
+    }
+    expect(t.started).toHaveLength(0);
+    // None of those took a place, so the app can still send an alert that repeats.
+    expect((await t.urgent("alice", a, "user:bob@example.com")).warning).toBeUndefined();
+    expect(t.started).toHaveLength(1);
+  });
+
   it("counts from the repeating-receipts index, not from history", () => {
     const t = setup();
     let sql = "";

@@ -33,8 +33,10 @@ export default function Settings() {
             : "Notifications from Flare are working on this phone.",
         ...(priority === 2 && { retry: 60, expire: 300 }),
       }),
-    onSuccess: (r) =>
-      r.recipients === 0 ? Alert.alert("Not sent", "Flare couldn't find you as a recipient.") : undefined,
+    onSuccess: (r) => {
+      if (r.recipients === 0) Alert.alert("Not sent", "Flare couldn't find you as a recipient.");
+      else if (r.warning) Alert.alert("Won't repeat", r.warning);
+    },
     onError: (e) => Alert.alert("Couldn't send", e.message),
   });
 
