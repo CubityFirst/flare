@@ -10,8 +10,14 @@ import { defaultDeviceName, unregisterDevice } from "./push";
 
 export const DEFAULT_URL: string = (Constants.expoConfig?.extra?.flareUrl as string | undefined) ?? "https://flare.cubityfir.st";
 
-/** Where the browser hands the finished sign-in back to the app. */
-const REDIRECT = "flare://auth";
+/**
+ * Where the browser hands the finished sign-in back to the app: an App Link on an https server
+ * (only this app, as signed for release, can open it), else the flare:// scheme. Matches
+ * mobileRedirect() in worker/routes/auth.ts.
+ */
+export function redirectFor(base: string): string {
+  return /^https:\/\//i.test(base) ? `${base}/auth/app` : "flare://auth";
+}
 
 interface SessionValue {
   baseUrl: string;
@@ -51,7 +57,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const base = baseUrl.replace(/\/+$/, "");
       const { verifier, challenge } = await pkcePair();
       const path = opts.dev ? "/auth/dev-login" : "/auth/login";
-      const result = await WebBrowser.openAuthSessionAsync(`${base}${path}?mobile=${challenge}`, REDIRECT, {
+      const result = await WebBrowser.openAuthSessionAsync(`${base}${path}?mobile=${challenge}`, redirectFor(base), {
         showInRecents: true,
       });
       if (result.type !== "success") return "cancelled";

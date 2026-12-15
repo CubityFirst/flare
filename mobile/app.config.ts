@@ -10,6 +10,17 @@ import type { ExpoConfig } from "expo/config";
  */
 const googleServicesFile = existsSync("./google-services.json") ? "./google-services.json" : undefined;
 
+/** The Flare server. Debug builds can point elsewhere from the sign-in screen. */
+const flareUrl = process.env.FLARE_URL ?? "https://flare.cubityfir.st";
+
+/**
+ * The server hands a finished sign-in back at https://<host>/auth/app, an App Link that Android
+ * opens only in a build signed with a certificate the server lists in
+ * /.well-known/assetlinks.json (`androidCertSha256` in cloudflare.config.ts). An http server
+ * (local development) uses the flare:// scheme instead.
+ */
+const appLinkHost = /^https:\/\/([^/?#]+)/i.exec(flareUrl)?.[1]?.toLowerCase();
+
 const config: ExpoConfig = {
   name: "Flare",
   slug: "flare",
@@ -28,6 +39,16 @@ const config: ExpoConfig = {
       monochromeImage: "./assets/android-icon-monochrome.png",
     },
     predictiveBackGestureEnabled: true,
+    ...(appLinkHost && {
+      intentFilters: [
+        {
+          action: "VIEW",
+          autoVerify: true,
+          data: [{ scheme: "https", host: appLinkHost, path: "/auth/app" }],
+          category: ["BROWSABLE", "DEFAULT"],
+        },
+      ],
+    }),
     ...(googleServicesFile && { googleServicesFile }),
   },
   plugins: [
@@ -46,8 +67,7 @@ const config: ExpoConfig = {
     typedRoutes: true,
   },
   extra: {
-    /** The Flare server. Debug builds can point elsewhere from the sign-in screen. */
-    flareUrl: process.env.FLARE_URL ?? "https://flare.cubityfir.st",
+    flareUrl,
   },
 };
 

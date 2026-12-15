@@ -82,7 +82,10 @@ approve users automatically. If your provider doesn't know the `roles` scope, dr
 the claim another way.
 
 For the Android app, build with `FLARE_URL=https://<domain>` and your own `google-services.json`, and set
-`FCM_SERVICE_ACCOUNT` to a service account key from the same Firebase project.
+`FCM_SERVICE_ACCOUNT` to a service account key from the same Firebase project. Put the SHA-256 fingerprint of
+the certificate that signs your builds in `androidCertSha256`. Flare serves it in
+`/.well-known/assetlinks.json`, and the app can only receive its sign-in if Android verified that file when the
+app was installed.
 
 ## Not done yet
 
