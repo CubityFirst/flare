@@ -125,6 +125,8 @@ function mobileChallenge(value: string | undefined | null): string | null {
   return value && challengeRe.test(value) ? value : null;
 }
 
+const codeRe = /^[A-Za-z0-9_-]{43}$/;
+
 /** Where the browser hands a finished sign-in back to the app. */
 export function mobileRedirect(env: Env): string {
   return env.APP_URL.startsWith("https://") ? new URL("/auth/app", env.APP_URL).href : "flare://auth";
@@ -141,7 +143,7 @@ function returnToAppPage(c: Ctx, target: string, opts: { auto: boolean }) {
         <p><a id="go" href="${target}" style="display:inline-block;padding:.75rem 1.25rem;border-radius:.5rem;background:#111;color:#fff;text-decoration:none">Return to the Flare app</a></p>
         ${opts.auto
           ? html`<script>location.replace(document.getElementById("go").href);</script>`
-          : html`<p style="color:#666;font-size:.9rem">If the button doesn't open the app, update Flare from the Devices page on the web, then sign in again.</p>`}
+          : html`<p style="color:#666;font-size:.9rem">If the button doesn't open the app, this copy of the app can't take sign-ins from this server. Install a current release of Flare, then sign in again.</p>`}
       </body>`,
   );
 }
@@ -152,19 +154,34 @@ async function mobileHandoff(c: Ctx, userId: string, challenge: string, idToken:
     .bind(await sha256Hex(code), userId, challenge, idToken, Date.now() + MOBILE_CODE_TTL)
     .run();
   const target = `${mobileRedirect(c.env)}?code=${code}`;
+  if (target.startsWith("https://")) {
+    // The sign-in form's submit started this chain of redirects, and Chrome hands an App Link
+    // reached that way to the app. If it doesn't, /auth/app sends the tab on to a button.
+    c.header("Cache-Control", "no-store");
+    return c.redirect(target, 302);
+  }
   // A page rather than a redirect: browsers may refuse to open an app from a redirect, but a
   // tap on the button always works.
   return returnToAppPage(c, target, { auto: true });
 }
 
 /**
- * The App Link itself. Android normally opens it in the app, so this only renders when it
- * didn't: the browser didn't hand the link over, or this copy of the app isn't one the domain
- * lists. A tap on the button is a fresh, user-started navigation, which browsers do hand over.
+ * The App Link. Android normally opens it in the app, so the Worker only sees it when that
+ * didn't happen. The button can't be on this page: Chrome keeps a link in the tab when it goes
+ * to a page the same apps handle as the current one, so a link from here back to /auth/app
+ * would just reload it. From /auth/return, which the app doesn't handle, a tap opens the app.
  */
 auth.get("/app", (c) => {
   const code = c.req.query("code") ?? "";
-  if (!/^[A-Za-z0-9_-]{43}$/.test(code)) return errorPage(c, "This sign-in link is incomplete. Please sign in again from the app.");
+  if (!codeRe.test(code)) return errorPage(c, "This sign-in link is incomplete. Please sign in again from the app.");
+  c.header("Cache-Control", "no-store");
+  c.header("Referrer-Policy", "no-referrer");
+  return c.redirect(`/auth/return?code=${code}`, 302);
+});
+
+auth.get("/return", (c) => {
+  const code = c.req.query("code") ?? "";
+  if (!codeRe.test(code)) return errorPage(c, "This sign-in link is incomplete. Please sign in again from the app.");
   return returnToAppPage(c, `${mobileRedirect(c.env)}?code=${code}`, { auto: false });
 });
 

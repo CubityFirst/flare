@@ -56,16 +56,14 @@ describe("app sign-in hand-off", () => {
       { method: "POST", body: new URLSearchParams({ email: "a@example.com", mobile: challenge }) },
       env,
     );
-    expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
-    const page = await res.text();
-    return { env, verifier, page };
+    return { env, verifier, res };
   }
 
-  it("hands an https deployment's code to /auth/app, where it can be redeemed once", async () => {
-    const { env, verifier, page } = await handOff("https://flare.example");
-    expect(page).not.toContain("flare://");
-    const code = /href="https:\/\/flare\.example\/auth\/app\?code=([A-Za-z0-9_-]{43})"/.exec(page)?.[1];
+  it("redirects an https deployment's sign-in to the App Link, and the code works once", async () => {
+    const { env, verifier, res } = await handOff("https://flare.example");
+    expect(res.status).toBe(302);
+    const code = /^https:\/\/flare\.example\/auth\/app\?code=([A-Za-z0-9_-]{43})$/.exec(res.headers.get("location") ?? "")?.[1];
     expect(code).toBeTruthy();
 
     const exchange = () =>
@@ -77,22 +75,32 @@ describe("app sign-in hand-off", () => {
   });
 
   it("keeps the flare:// scheme for a local http server", async () => {
-    const { page } = await handOff("http://localhost:5173");
-    expect(page).toMatch(/href="flare:\/\/auth\?code=[A-Za-z0-9_-]{43}"/);
+    const { res } = await handOff("http://localhost:5173");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toMatch(/href="flare:\/\/auth\?code=[A-Za-z0-9_-]{43}"/);
   });
 
-  it("serves a tap-to-return page when the App Link opens in the browser", async () => {
+  it("sends an App Link that opened in the browser to a page whose button goes back to it", async () => {
     const env = envOf({ APP_URL: "https://flare.example" });
     const code = "c".repeat(43);
-    const res = await app.request(`/auth/app?code=${code}`, {}, env);
+
+    // Not a page with a button: Chrome keeps a link from /auth/app to /auth/app in the tab.
+    const app1 = await app.request(`/auth/app?code=${code}`, {}, env);
+    expect(app1.status).toBe(302);
+    expect(app1.headers.get("location")).toBe(`/auth/return?code=${code}`);
+
+    const res = await app.request(`/auth/return?code=${code}`, {}, env);
     expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     const page = await res.text();
     expect(page).toContain(`href="https://flare.example/auth/app?code=${code}"`);
     expect(page).not.toContain("<script");
 
-    const bad = await app.request("/auth/app?code=%22%3E%3Cscript%3E", {}, env);
-    expect(bad.status).toBe(400);
-    expect(await bad.text()).not.toContain("<script>");
+    for (const path of ["/auth/app", "/auth/return"]) {
+      const bad = await app.request(`${path}?code=%22%3E%3Cscript%3E`, {}, env);
+      expect(bad.status).toBe(400);
+      expect(await bad.text()).not.toContain("<script>");
+    }
   });
 });

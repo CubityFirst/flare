@@ -10,8 +10,12 @@ import type { ExpoConfig } from "expo/config";
  */
 const googleServicesFile = existsSync("./google-services.json") ? "./google-services.json" : undefined;
 
-/** The Flare server. Debug builds can point elsewhere from the sign-in screen. */
-const flareUrl = process.env.FLARE_URL ?? "https://flare.cubityfir.st";
+/**
+ * The Flare server, as an origin (no default port, lower-case host) so that it matches the
+ * server's own URLs. Debug builds can point elsewhere from the sign-in screen.
+ */
+const server = new URL(process.env.FLARE_URL ?? "https://flare.cubityfir.st");
+const flareUrl = server.origin;
 
 /**
  * The server hands a finished sign-in back at https://<host>/auth/app, an App Link that Android
@@ -19,7 +23,7 @@ const flareUrl = process.env.FLARE_URL ?? "https://flare.cubityfir.st";
  * /.well-known/assetlinks.json (`androidCertSha256` in cloudflare.config.ts). An http server
  * (local development) uses the flare:// scheme instead.
  */
-const appLinkHost = /^https:\/\/([^/?#]+)/i.exec(flareUrl)?.[1]?.toLowerCase();
+const appLink = server.protocol === "https:" ? { host: server.hostname, ...(server.port && { port: server.port }) } : null;
 
 const config: ExpoConfig = {
   name: "Flare",
@@ -39,12 +43,12 @@ const config: ExpoConfig = {
       monochromeImage: "./assets/android-icon-monochrome.png",
     },
     predictiveBackGestureEnabled: true,
-    ...(appLinkHost && {
+    ...(appLink && {
       intentFilters: [
         {
           action: "VIEW",
           autoVerify: true,
-          data: [{ scheme: "https", host: appLinkHost, path: "/auth/app" }],
+          data: [{ scheme: "https", ...appLink, path: "/auth/app" }],
           category: ["BROWSABLE", "DEFAULT"],
         },
       ],

@@ -16,7 +16,11 @@ export const DEFAULT_URL: string = (Constants.expoConfig?.extra?.flareUrl as str
  * mobileRedirect() in worker/routes/auth.ts.
  */
 export function redirectFor(base: string): string {
-  return /^https:\/\//i.test(base) ? `${base}/auth/app` : "flare://auth";
+  // Written the way the server writes its own URL: lower-case host, no default port.
+  const m = /^https:\/\/([^/?#:]+)(:\d+)?$/i.exec(base);
+  if (!m) return "flare://auth";
+  const port = m[2] === ":443" ? "" : (m[2] ?? "");
+  return `https://${m[1].toLowerCase()}${port}/auth/app`;
 }
 
 interface SessionValue {
