@@ -79,7 +79,7 @@ export async function encryptPayload(
   const nonce = await hkdf(salt, ikm, utf8("Content-Encoding: nonce\0"), 12);
 
   // Single record: plaintext followed by the 0x02 "last record" delimiter.
-  if (plaintext.length + 1 + 16 > RECORD_SIZE) throw new Error("Payload too large");
+  if (plaintext.length > MAX_PLAINTEXT_BYTES) throw new Error("Payload too large");
   const padded = concat(plaintext, new Uint8Array([2]));
   const aesKey = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
   const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, aesKey, padded));

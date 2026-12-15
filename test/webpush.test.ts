@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import ece from "http_ece";
 import { b64urlDecode, b64urlEncode } from "../worker/lib/encoding";
 import { fitPayload } from "../worker/lib/fcm";
+import { buildPushContent } from "../worker/lib/push";
 import { encryptPayload, MAX_PLAINTEXT_BYTES, sendWebPush, vapidAuthorization } from "../worker/lib/webpush";
 
 describe("web push encryption", () => {
@@ -39,6 +40,14 @@ describe("web push encryption", () => {
     const plain = JSON.parse(ece.decrypt(Buffer.from(body), { version: "aes128gcm", privateKey: ua, authSecret: auth }).toString("utf8"));
     expect(plain.body.startsWith("漢")).toBe(true);
     expect(plain.body.endsWith("…")).toBe(true);
+  });
+
+  it("doesn't cut an emoji in half when truncating the body", () => {
+    const c = buildPushContent({
+      id: "m", title: null, body: `${"a".repeat(1498)}🔥🔥`, html: false, priority: 0,
+      sound: null, soundUrl: null, url: null, appName: null, receipt: null,
+    });
+    expect(c.body).toBe(`${"a".repeat(1498)}…`);
   });
 
   it("doesn't mark a subscription gone when the payload can't be encrypted", async () => {

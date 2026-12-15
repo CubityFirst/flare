@@ -39,7 +39,10 @@ function stripHtml(s: string) {
 }
 
 function truncate(s: string, n: number) {
-  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+  if (s.length <= n) return s;
+  // Don't leave half of a surrogate pair (an emoji) before the ellipsis.
+  const end = /[\uD800-\uDBFF]/.test(s[n - 2] ?? "") ? n - 2 : n - 1;
+  return `${s.slice(0, end)}…`;
 }
 
 export function buildPushContent(m: {

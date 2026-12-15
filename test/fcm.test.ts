@@ -110,11 +110,18 @@ describe("FCM sender", () => {
     expect(JSON.parse(out).body.endsWith("…")).toBe(true);
   });
 
-  it("drops the link and shortens the title when the body alone can't make it fit", () => {
-    const out = fitPayload({ title: "題".repeat(1000), body: "x", url: `https://example.com/${"é".repeat(2000)}` }, 1000);
+  it("drops the link rather than lose the whole body to it", () => {
+    const out = fitPayload({ title: "t", body: "Disk full on nas", url: `https://example.com/${"é".repeat(2000)}` }, 1000);
     const p = JSON.parse(out);
     expect(new TextEncoder().encode(out).byteLength).toBeLessThanOrEqual(1000);
-    expect(p.body).toBe("");
+    expect(p.body).toBe("Disk full on nas");
+    expect(p.url).toBeNull();
+  });
+
+  it("shortens the title when nothing else is left to cut", () => {
+    const out = fitPayload({ title: "題".repeat(1000), body: "x", url: "https://example.com/" }, 1000);
+    const p = JSON.parse(out);
+    expect(new TextEncoder().encode(out).byteLength).toBeLessThanOrEqual(1000);
     expect(p.url).toBeNull();
     expect(p.title.endsWith("…")).toBe(true);
   });

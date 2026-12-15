@@ -93,29 +93,26 @@ function shrink(s: string): string {
 
 /**
  * Serialises `payload` as JSON of at most `maxBytes` UTF-8 bytes (FCM's data limit by default).
- * Shortens the body first, then drops the link, then shortens the title. Limits are in bytes,
- * not characters, so multi-byte text (CJK, emoji) is handled.
+ * Limits are in bytes, not characters, so multi-byte text (CJK, emoji) is handled. The message
+ * text matters most: the body is shortened first, but if a long link would leave no body at
+ * all, the link is dropped instead. The title is shortened last.
  */
 export function fitPayload<T extends { body: string; title?: string; url?: string | null }>(
   payload: T,
   maxBytes = MAX_DATA_BYTES,
 ): string {
-  let p = payload;
-  let json = JSON.stringify(p);
-  const tooBig = () => utf8(json).byteLength > maxBytes;
-  while (tooBig() && p.body.length > 0) {
-    p = { ...p, body: shrink(p.body) };
-    json = JSON.stringify(p);
+  const tooBig = (p: T) => utf8(JSON.stringify(p)).byteLength > maxBytes;
+  const fitBody = (p: T) => {
+    while (tooBig(p) && p.body.length > 0) p = { ...p, body: shrink(p.body) };
+    return p;
+  };
+  let p = fitBody(payload);
+  if (p.url && (tooBig(p) || p.body !== payload.body)) {
+    const withoutUrl = fitBody({ ...payload, url: null });
+    if (tooBig(p) || (p.body === "" && withoutUrl.body !== "")) p = withoutUrl;
   }
-  if (tooBig() && p.url) {
-    p = { ...p, url: null };
-    json = JSON.stringify(p);
-  }
-  while (tooBig() && p.title) {
-    p = { ...p, title: shrink(p.title) };
-    json = JSON.stringify(p);
-  }
-  return json;
+  while (tooBig(p) && p.title) p = { ...p, title: shrink(p.title) };
+  return JSON.stringify(p);
 }
 
 /**
