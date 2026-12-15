@@ -99,6 +99,31 @@ export interface Group {
   myRole: "owner" | "member" | null;
   muted: boolean;
   members?: GroupMember[];
+  /** Pending invitations. Only returned to people who can manage the group. */
+  invites?: GroupInvite[];
+}
+
+/** A pending invitation, as the group's owners see it. */
+export interface GroupInvite {
+  id: string;
+  email: string;
+  role: "owner" | "member";
+  invitedBy: string | null;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/** A pending invitation, as the invited person sees it. */
+export interface MyInvite {
+  id: string;
+  groupId: string;
+  groupName: string;
+  groupSlug: string;
+  groupDescription: string | null;
+  role: "owner" | "member";
+  invitedBy: string | null;
+  createdAt: number;
+  expiresAt: number;
 }
 
 export interface Sound {

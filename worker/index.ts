@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "./lib/context";
-import { api } from "./routes/api";
+import { api, INVITE_TTL } from "./routes/api";
 import { MOBILE_MAX_AGE, WEB_MAX_AGE } from "./lib/session";
 import { auth } from "./routes/auth";
 import { pushoverCompat, v1 } from "./routes/v1";
@@ -40,6 +40,7 @@ async function cleanup(env: Env) {
     ).bind(now, now - MOBILE_MAX_AGE, now - WEB_MAX_AGE),
     // Single-use app sign-in codes live for minutes; drop any that were never redeemed.
     env.DB.prepare("DELETE FROM mobile_codes WHERE expires_at < ?").bind(now),
+    env.DB.prepare("DELETE FROM group_invites WHERE created_at < ?").bind(now - INVITE_TTL),
   ]);
 }
 

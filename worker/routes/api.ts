@@ -8,8 +8,10 @@ import type {
   FeedItem,
   FeedPage,
   Group,
+  GroupInvite,
   GroupMember,
   Me,
+  MyInvite,
   Priority,
   Sound,
   User,
@@ -680,7 +682,15 @@ api.get("/groups/:id", async (c) => {
     muted: Boolean(m.muted),
     joinedAt: m.created_at,
   }));
-  return c.json<Group>({ ...toGroup(g), members });
+  const canManage = g.my_role === "owner" || c.get("user").role === "admin";
+  const invites = canManage
+    ? (
+        await c.env.DB.prepare(`${INVITE_SELECT} WHERE i.group_id = ? AND i.created_at > ? ORDER BY i.created_at DESC`)
+          .bind(g.id, Date.now() - INVITE_TTL)
+          .all<InviteRow>()
+      ).results.map(toInvite)
+    : undefined;
+  return c.json<Group>({ ...toGroup(g), members, ...(invites ? { invites } : {}) });
 });
 
 api.patch("/groups/:id", async (c) => {
@@ -703,22 +713,153 @@ api.delete("/groups/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-api.post("/groups/:id/members", async (c) => {
-  const g = await loadGroup(c, c.req.param("id"), "owner");
+// ---------------------------------------------------------------------------
+// Group invitations. Nobody joins a group without accepting, because membership lets the
+// other members send to you directly (see resolveRecipients in lib/send.ts).
+
+/** How long an invitation stays open. */
+export const INVITE_TTL = 30 * 86400_000;
+/** Open invitations a group can have at once. */
+export const MAX_PENDING_INVITES = 50;
+
+interface InviteRow {
+  id: string;
+  group_id: string;
+  email: string;
+  role: "owner" | "member";
+  invited_by_name: string | null;
+  created_at: number;
+}
+
+const toInvite = (r: InviteRow): GroupInvite => ({
+  id: r.id,
+  email: r.email,
+  role: r.role,
+  invitedBy: r.invited_by_name,
+  createdAt: r.created_at,
+  expiresAt: r.created_at + INVITE_TTL,
+});
+
+const INVITE_SELECT = `
+  SELECT i.*, COALESCE(u.name, u.email) AS invited_by_name
+  FROM group_invites i LEFT JOIN users u ON u.id = i.invited_by`;
+
+/**
+ * Invites someone by email. The answer is the same whether or not the address has an account,
+ * so this can't be used to find out who uses Flare. The invitation shows up on the person's
+ * Groups page once they sign in with that address.
+ */
+async function inviteMember(c: Ctx) {
+  const g = await loadGroup(c, c.req.param("id")!, "owner");
   const input = parse(
-    z.object({ email: z.string().trim().toLowerCase().email(), role: z.enum(["owner", "member"]).optional() }),
+    z.object({ email: z.string().trim().toLowerCase().email().max(320), role: z.enum(["owner", "member"]).optional() }),
     await jsonBody(c),
   );
-  const target = await c.env.DB.prepare("SELECT id FROM users WHERE email = ? COLLATE NOCASE AND status = 'active'")
-    .bind(input.email)
-    .first<{ id: string }>();
-  if (!target) fail(404, "No approved user with that email. They need to sign in to Flare first.");
-  await c.env.DB.prepare(
-    "INSERT INTO group_members (group_id, user_id, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+  const now = Date.now();
+  // Members are listed on the group page already, so saying so reveals nothing new.
+  const member = await c.env.DB.prepare(
+    "SELECT 1 FROM group_members gm JOIN users u ON u.id = gm.user_id WHERE gm.group_id = ? AND u.email = ? COLLATE NOCASE",
   )
-    .bind(g.id, target.id, input.role ?? "member", Date.now())
+    .bind(g.id, input.email)
+    .first();
+  if (member) fail(409, "They're already in this group");
+  const pending = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM group_invites WHERE group_id = ? AND created_at > ? AND email != ?",
+  )
+    .bind(g.id, now - INVITE_TTL, input.email)
+    .first<{ n: number }>();
+  if ((pending?.n ?? 0) >= MAX_PENDING_INVITES) {
+    fail(400, `A group can have at most ${MAX_PENDING_INVITES} open invitations. Cancel some first.`);
+  }
+  // Inviting the same address again renews the invitation.
+  const row = await c.env.DB.prepare(
+    `INSERT INTO group_invites (id, group_id, email, role, invited_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (group_id, email) DO UPDATE SET role = excluded.role, invited_by = excluded.invited_by,
+       created_at = excluded.created_at
+     RETURNING id`,
+  )
+    .bind(randomId(), g.id, input.email, input.role ?? "member", c.get("user").id, now)
+    .first<{ id: string }>();
+  const invite = await c.env.DB.prepare(`${INVITE_SELECT} WHERE i.id = ?`).bind(row!.id).first<InviteRow>();
+  return c.json(toInvite(invite!), 201);
+}
+
+api.post("/groups/:id/invites", inviteMember);
+// The old "add member" route, for web app tabs still running the previous version.
+api.post("/groups/:id/members", inviteMember);
+
+api.delete("/groups/:id/invites/:inviteId", async (c) => {
+  const g = await loadGroup(c, c.req.param("id"), "owner");
+  await c.env.DB.prepare("DELETE FROM group_invites WHERE id = ? AND group_id = ?")
+    .bind(c.req.param("inviteId"), g.id)
     .run();
-  return c.json({ ok: true }, 201);
+  return c.json({ ok: true });
+});
+
+interface MyInviteRow {
+  id: string;
+  group_id: string;
+  role: "owner" | "member";
+  created_at: number;
+  group_name: string;
+  group_slug: string;
+  group_description: string | null;
+  invited_by_name: string | null;
+}
+
+/** Open invitations for the signed-in user's email address. */
+async function myInvites(c: Ctx, id?: string) {
+  const user = c.get("user");
+  if (!user.email) return [];
+  const { results } = await c.env.DB.prepare(
+    `SELECT i.id, i.group_id, i.role, i.created_at, g.name AS group_name, g.slug AS group_slug,
+            g.description AS group_description, COALESCE(u.name, u.email) AS invited_by_name
+     FROM group_invites i JOIN groups g ON g.id = i.group_id LEFT JOIN users u ON u.id = i.invited_by
+     WHERE i.email = ? AND i.created_at > ? ${id ? "AND i.id = ?" : ""}
+       AND NOT EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = i.group_id AND gm.user_id = ?)
+     ORDER BY i.created_at DESC`,
+  )
+    .bind(...[user.email, Date.now() - INVITE_TTL, ...(id ? [id] : []), user.id])
+    .all<MyInviteRow>();
+  return results;
+}
+
+api.get("/invites", async (c) =>
+  c.json<MyInvite[]>(
+    (await myInvites(c)).map((r) => ({
+      id: r.id,
+      groupId: r.group_id,
+      groupName: r.group_name,
+      groupSlug: r.group_slug,
+      groupDescription: r.group_description,
+      role: r.role,
+      invitedBy: r.invited_by_name,
+      createdAt: r.created_at,
+      expiresAt: r.created_at + INVITE_TTL,
+    })),
+  ),
+);
+
+api.post("/invites/:id/accept", async (c) => {
+  const [invite] = await myInvites(c, c.req.param("id"));
+  if (!invite) fail(404, "Invitation not found. It may have expired or been cancelled.");
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      "INSERT INTO group_members (group_id, user_id, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    ).bind(invite.group_id, c.get("user").id, invite.role, Date.now()),
+    c.env.DB.prepare("DELETE FROM group_invites WHERE id = ?").bind(invite.id),
+  ]);
+  return c.json(toGroup(await loadGroup(c, invite.group_id, "member")));
+});
+
+api.post("/invites/:id/decline", async (c) => {
+  const user = c.get("user");
+  if (user.email) {
+    await c.env.DB.prepare("DELETE FROM group_invites WHERE id = ? AND email = ?")
+      .bind(c.req.param("id"), user.email)
+      .run();
+  }
+  return c.json({ ok: true });
 });
 
 api.patch("/groups/:id/members/:userId", async (c) => {
