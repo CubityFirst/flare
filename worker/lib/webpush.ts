@@ -34,6 +34,12 @@ export interface PushResult {
 }
 
 const RECORD_SIZE = 4096;
+/**
+ * Largest plaintext that keeps the whole encrypted body within 4096 bytes, the size every push
+ * service must accept (RFC 8030 section 7.2): 86 bytes of header (salt, record size, key length,
+ * 65-byte key), then the plaintext, a 1-byte delimiter and a 16-byte AES-GCM tag.
+ */
+export const MAX_PLAINTEXT_BYTES = 4096 - 86 - 1 - 16;
 
 async function hkdf(salt: Uint8Array<ArrayBuffer>, ikm: Uint8Array<ArrayBuffer>, info: Uint8Array<ArrayBuffer>, length: number) {
   const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
@@ -138,7 +144,9 @@ export async function sendWebPush(
   try {
     body = await encryptPayload(sub, utf8(payload));
   } catch (e) {
-    return { ok: false, status: 0, gone: true, error: `encrypt: ${(e as Error).message}` };
+    // A local failure (payload too large, bad keys) says nothing about whether the subscription
+    // is alive, so it must never get the device deleted. Only the push service's 404/410 does.
+    return { ok: false, status: 0, gone: false, error: `encrypt: ${(e as Error).message}` };
   }
   const headers: Record<string, string> = {
     "Content-Encoding": "aes128gcm",

@@ -110,6 +110,21 @@ describe("FCM sender", () => {
     expect(JSON.parse(out).body.endsWith("…")).toBe(true);
   });
 
+  it("drops the link and shortens the title when the body alone can't make it fit", () => {
+    const out = fitPayload({ title: "題".repeat(1000), body: "x", url: `https://example.com/${"é".repeat(2000)}` }, 1000);
+    const p = JSON.parse(out);
+    expect(new TextEncoder().encode(out).byteLength).toBeLessThanOrEqual(1000);
+    expect(p.body).toBe("");
+    expect(p.url).toBeNull();
+    expect(p.title.endsWith("…")).toBe(true);
+  });
+
+  it("never splits a surrogate pair", () => {
+    const out = fitPayload({ body: "🔥".repeat(2000) }, 500);
+    expect(JSON.parse(out).body).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(out).not.toMatch(/\\ud83d"/i);
+  });
+
   it("does nothing without a service account", async () => {
     const r = await sendFcm({} as Env, "tok", { body: "x" }, { highPriority: true });
     expect(r.ok).toBe(false);

@@ -79,13 +79,41 @@ async function accessToken(sa: ServiceAccount): Promise<string> {
   return body.access_token;
 }
 
-/** Shortens the body until the JSON payload fits in an FCM data message. */
-export function fitPayload<T extends { body: string }>(payload: T): string {
-  let json = JSON.stringify(payload);
-  let body = payload.body;
-  while (utf8(json).byteLength > MAX_DATA_BYTES && body.length > 0) {
-    body = `${body.slice(0, Math.floor(body.length * 0.8))}…`;
-    json = JSON.stringify({ ...payload, body });
+/**
+ * Cuts `s` to about 80% of its length plus an ellipsis, without splitting a surrogate pair.
+ * Always returns something strictly shorter, and "" once `s` is too short to cut.
+ */
+function shrink(s: string): string {
+  if (s.length <= 5) return "";
+  let end = Math.floor(s.length * 0.8);
+  const last = s.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return `${s.slice(0, end)}…`;
+}
+
+/**
+ * Serialises `payload` as JSON of at most `maxBytes` UTF-8 bytes (FCM's data limit by default).
+ * Shortens the body first, then drops the link, then shortens the title. Limits are in bytes,
+ * not characters, so multi-byte text (CJK, emoji) is handled.
+ */
+export function fitPayload<T extends { body: string; title?: string; url?: string | null }>(
+  payload: T,
+  maxBytes = MAX_DATA_BYTES,
+): string {
+  let p = payload;
+  let json = JSON.stringify(p);
+  const tooBig = () => utf8(json).byteLength > maxBytes;
+  while (tooBig() && p.body.length > 0) {
+    p = { ...p, body: shrink(p.body) };
+    json = JSON.stringify(p);
+  }
+  if (tooBig() && p.url) {
+    p = { ...p, url: null };
+    json = JSON.stringify(p);
+  }
+  while (tooBig() && p.title) {
+    p = { ...p, title: shrink(p.title) };
+    json = JSON.stringify(p);
   }
   return json;
 }

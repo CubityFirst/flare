@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 // @ts-expect-error no types published
 import ece from "http_ece";
 import { b64urlDecode, b64urlEncode } from "../worker/lib/encoding";
-import { encryptPayload, vapidAuthorization } from "../worker/lib/webpush";
+import { fitPayload } from "../worker/lib/fcm";
+import { encryptPayload, MAX_PLAINTEXT_BYTES, sendWebPush, vapidAuthorization } from "../worker/lib/webpush";
 
 describe("web push encryption", () => {
   it("produces aes128gcm that a reference implementation decrypts", async () => {
@@ -18,6 +19,40 @@ describe("web push encryption", () => {
     );
     const plain = ece.decrypt(Buffer.from(body), { version: "aes128gcm", privateKey: ua, authSecret: auth });
     expect(plain.toString("utf8")).toBe(message);
+  });
+
+  it("fits a 1500-character CJK message into one record that decrypts", async () => {
+    const ua = createECDH("prime256v1");
+    ua.generateKeys();
+    const auth = randomBytes(16);
+    // 1500 CJK characters are about 4.5 KB of UTF-8, more than a push message can carry.
+    const json = fitPayload(
+      { v: 1, title: "通知", body: "漢".repeat(1500), url: `https://example.com/${"a".repeat(1000)}` },
+      MAX_PLAINTEXT_BYTES,
+    );
+    expect(new TextEncoder().encode(json).byteLength).toBeLessThanOrEqual(MAX_PLAINTEXT_BYTES);
+    const body = await encryptPayload(
+      { p256dh: b64urlEncode(new Uint8Array(ua.getPublicKey())), auth: b64urlEncode(new Uint8Array(auth)) },
+      new TextEncoder().encode(json) as Uint8Array<ArrayBuffer>,
+    );
+    expect(body.byteLength).toBeLessThanOrEqual(4096);
+    const plain = JSON.parse(ece.decrypt(Buffer.from(body), { version: "aes128gcm", privateKey: ua, authSecret: auth }).toString("utf8"));
+    expect(plain.body.startsWith("漢")).toBe(true);
+    expect(plain.body.endsWith("…")).toBe(true);
+  });
+
+  it("doesn't mark a subscription gone when the payload can't be encrypted", async () => {
+    const ua = createECDH("prime256v1");
+    ua.generateKeys();
+    const sub = {
+      endpoint: "https://push.example.com/abc",
+      p256dh: b64urlEncode(new Uint8Array(ua.getPublicKey())),
+      auth: b64urlEncode(randomBytes(16)),
+    };
+    const r = await sendWebPush(sub, "漢".repeat(1500), { publicKey: "", privateKey: "", subject: "mailto:a@b.c" });
+    expect(r.ok).toBe(false);
+    expect(r.gone).toBe(false);
+    expect(r.error).toMatch(/too large/i);
   });
 
   it("rejects malformed subscription keys", async () => {

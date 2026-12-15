@@ -1,6 +1,6 @@
 import type { Priority, PushPayload } from "@shared/types";
-import { fcmConfigured, sendFcm } from "./fcm";
-import { sendWebPush, type Urgency, type VapidKeys } from "./webpush";
+import { fcmConfigured, fitPayload, sendFcm } from "./fcm";
+import { MAX_PLAINTEXT_BYTES, sendWebPush, type Urgency, type VapidKeys } from "./webpush";
 
 export function vapidKeys(env: Env): VapidKeys | null {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return null;
@@ -119,7 +119,7 @@ export async function pushToTargets(
         return { device: d, result: r };
       }
       const r = vapid
-        ? await sendWebPush(d, JSON.stringify(payload), vapid, {
+        ? await sendWebPush(d, fitPayload(payload, MAX_PLAINTEXT_BYTES), vapid, {
             ttl: opts.ttl,
             urgency: urgencyFor(content.priority),
             topic: opts.topic,
