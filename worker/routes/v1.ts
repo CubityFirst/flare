@@ -102,7 +102,12 @@ async function ownReceipt(c: Ctx, id: string, opts: { queryToken?: boolean; body
   return r;
 }
 
-v1.get("/receipts/:id", async (c) => c.json(toReceipt(await ownReceipt(c, c.req.param("id")))));
+v1.get("/receipts/:id", async (c) => {
+  const r = await ownReceipt(c, c.req.param("id"));
+  // API keys run in anyone's scripts and services, so they get the acknowledger's opaque user
+  // ID rather than a display name, which can be an email address.
+  return c.json({ ...toReceipt(r), acknowledgedBy: r.acknowledged_by });
+});
 
 v1.post("/receipts/:id/cancel", async (c) => {
   const r = await ownReceipt(c, c.req.param("id"), { body: await flexibleBody(c) });

@@ -22,8 +22,7 @@ export function toReceipt(r: ReceiptRow & { acknowledged_by_name?: string | null
     id: r.id,
     acknowledged: r.acknowledged_at !== null,
     acknowledgedAt: r.acknowledged_at,
-    // The acknowledger's display name, or their opaque user ID if they have none.
-    acknowledgedBy: r.acknowledged_by_name ?? r.acknowledged_by ?? null,
+    acknowledgedBy: r.acknowledged_by_name ?? null,
     lastSentAt: r.last_sent_at,
     sentCount: r.sent_count,
     expired: r.expired_at !== null || (r.acknowledged_at === null && Date.now() >= r.expire_at),
@@ -35,13 +34,12 @@ export function toReceipt(r: ReceiptRow & { acknowledged_by_name?: string | null
 
 export async function getReceipt(env: Env, id: string) {
   return env.DB.prepare(
-    // API-key clients may be anyone's script, so this never falls back to the user's email.
-    `SELECT r.*, m.app_id, m.sender_user_id, u.name AS acknowledged_by_name
-     FROM receipts r JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.acknowledged_by
+    `SELECT r.*, m.app_id, m.sender_user_id
+     FROM receipts r JOIN messages m ON m.id = r.message_id
      WHERE r.id = ?`,
   )
     .bind(id)
-    .first<ReceiptRow & { app_id: string | null; sender_user_id: string | null; acknowledged_by_name: string | null }>();
+    .first<ReceiptRow & { app_id: string | null; sender_user_id: string | null }>();
 }
 
 async function stopRepeats(env: Env, id: string) {

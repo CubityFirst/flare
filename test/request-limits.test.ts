@@ -105,6 +105,22 @@ describe("Pushover endpoint", () => {
     expect(((await res.json()) as { errors: string[] }).errors[0]).toBe("Invalid API key");
   });
 
+  it("refuses a large body made of many small fields", async () => {
+    const res = await pushoverCompat.request(
+      "/messages.json",
+      { method: "POST", body: "a=1&".repeat(50_000), headers: { "content-type": "application/x-www-form-urlencoded" } },
+      {} as Env,
+    );
+    expect(res.status).toBe(413);
+  });
+
+  it("refuses a large multipart body made of many small parts", async () => {
+    const form = new FormData();
+    for (let i = 0; i < 3000; i++) form.append(`f${i}`, "x".repeat(20));
+    const res = await pushoverCompat.request("/messages.json", { method: "POST", body: form }, {} as Env);
+    expect(res.status).toBe(413);
+  });
+
   it("reads the token from the form body when cancelling a receipt", async () => {
     const looked: unknown[] = [];
     const db = { prepare: () => ({ bind: (...args: unknown[]) => (looked.push(...args), { first: async () => null }) }) };

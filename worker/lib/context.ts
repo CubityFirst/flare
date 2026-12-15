@@ -118,10 +118,50 @@ export async function jsonBody(c: Ctx): Promise<unknown> {
   }
 }
 
+/** How many times any of `bytes` occurs in `body`. */
+function countBytes(body: Uint8Array, ...bytes: number[]): number {
+  let n = 0;
+  for (const b of body) if (bytes.includes(b)) n++;
+  return n;
+}
+
+/** How many times `needle` occurs in `body`. */
+function countSequence(body: Uint8Array, needle: Uint8Array): number {
+  if (!needle.length) return 0;
+  let n = 0;
+  for (let i = body.indexOf(needle[0]); i !== -1 && i <= body.length - needle.length; i = body.indexOf(needle[0], i + 1)) {
+    let match = true;
+    for (let j = 1; j < needle.length && match; j++) match = body[i + j] === needle[j];
+    if (match) n++;
+  }
+  return n;
+}
+
+/**
+ * A body past the normal message size is only there to carry an attachment, which is one big
+ * field. Refuse large bodies made of many small fields instead: parsing those into objects
+ * costs far more memory than their size, and this runs before the API key is checked.
+ */
+function assertFewFields(c: Ctx, type: string, body: Uint8Array) {
+  if (body.byteLength <= MAX_MESSAGE_BYTES) return;
+  let fields: number;
+  if (type === "multipart/form-data") {
+    const boundary = /boundary="?([^";]+)"?/i.exec(c.req.header("content-type") ?? "")?.[1] ?? "";
+    fields = countSequence(body, new TextEncoder().encode(`--${boundary}`));
+  } else if (type === "application/x-www-form-urlencoded") {
+    fields = countBytes(body, 0x26); // &
+  } else {
+    // JSON: commas and brackets. Base64 contains none, and a 4,096-character message only a few thousand.
+    fields = countBytes(body, 0x2c, 0x7b, 0x5b) / 10;
+  }
+  if (fields > 1000) fail(413, "Too many fields in a large request");
+}
+
 /** Accepts JSON, urlencoded or multipart bodies (for Pushover-style clients and curl -F). */
 export async function flexibleBody(c: Ctx, max = MAX_MESSAGE_BYTES): Promise<Record<string, unknown>> {
   const type = mediaType(c);
   const body = await readBodyLimited(c, max);
+  assertFewFields(c, type, body);
   const text = () => new TextDecoder().decode(body);
   if (type === "application/json") {
     try {
@@ -132,7 +172,11 @@ export async function flexibleBody(c: Ctx, max = MAX_MESSAGE_BYTES): Promise<Rec
   }
   if (type === "application/x-www-form-urlencoded" || type === "multipart/form-data") {
     const form = await parseForm(c, body);
-    return Object.fromEntries([...form.entries()].filter(([, v]) => typeof v === "string"));
+    const out: Record<string, unknown> = {};
+    form.forEach((v, k) => {
+      if (typeof v === "string") out[k] = v;
+    });
+    return out;
   }
   // No usable content type: accept a JSON object or urlencoded text.
   const raw = text();
