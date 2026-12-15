@@ -33,6 +33,8 @@ async function cleanup(env: Env) {
        AND id NOT IN (SELECT message_id FROM receipts WHERE acknowledged_at IS NULL AND cancelled_at IS NULL AND expire_at > ?)`,
     ).bind(cutoff, now - 86400_000, now),
     env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
+    // Single-use app sign-in codes live for minutes; drop any that were never redeemed.
+    env.DB.prepare("DELETE FROM mobile_codes WHERE expires_at < ?").bind(now),
   ]);
 }
 

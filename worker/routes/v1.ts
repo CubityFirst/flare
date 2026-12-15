@@ -1,23 +1,30 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { BUILTIN_SOUNDS } from "@shared/sounds";
-import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, type UserRow } from "../lib/context";
+import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, MAX_PUSHOVER_BYTES, type UserRow } from "../lib/context";
 import { sha256Hex } from "../lib/encoding";
 import { cancelReceipt, getReceipt, toReceipt } from "../lib/receipts";
 import { sendMessage } from "../lib/send";
 
 /**
  * Authenticates an API key from `Authorization: Bearer <key>`, `X-API-Key`, or a `token`
- * field (Pushover style), and sets `app` and `user` (the app owner).
+ * body field (Pushover style), and sets `app` and `user` (the app owner).
+ *
+ * A `?token=` query parameter is only accepted where `queryToken` is set: the Pushover GET
+ * endpoints, whose clients have no other way to send it. Elsewhere it's refused, because URLs
+ * end up in logs and browser history.
  */
-async function authenticateKey(c: Ctx, body?: Record<string, unknown>) {
+async function authenticateKey(c: Ctx, body?: Record<string, unknown>, { queryToken = false } = {}) {
   const header = c.req.header("authorization");
   const key =
     (header?.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : undefined) ??
     c.req.header("x-api-key") ??
     (typeof body?.token === "string" ? body.token : undefined) ??
-    c.req.query("token");
-  if (!key) fail(401, "API key required (Authorization: Bearer <key>)");
+    (queryToken ? c.req.query("token") : undefined);
+  if (!key) {
+    if (c.req.query("token")) fail(401, "Send the API key in the Authorization header, not the URL");
+    fail(401, "API key required (Authorization: Bearer <key>)");
+  }
 
   const row = await c.env.DB.prepare(
     `SELECT k.id AS key_id, k.last_used_at, a.*, u.id AS u_id, u.oidc_iss, u.oidc_sub, u.email, u.name AS u_name, u.picture,
@@ -87,18 +94,23 @@ v1.get("/sounds", async (c) => {
   });
 });
 
-async function ownReceipt(c: Ctx, id: string) {
-  const { app, user } = await authenticateKey(c);
+async function ownReceipt(c: Ctx, id: string, opts: { queryToken?: boolean; body?: Record<string, unknown> } = {}) {
+  const { app, user } = await authenticateKey(c, opts.body, { queryToken: opts.queryToken });
   const r = await getReceipt(c.env, id);
   // Any key belonging to the same owner can read/cancel, so rotating keys doesn't orphan receipts.
   if (!r || (r.app_id !== app.id && r.sender_user_id !== user.id)) fail(404, "Receipt not found");
   return r;
 }
 
-v1.get("/receipts/:id", async (c) => c.json(toReceipt(await ownReceipt(c, c.req.param("id")))));
+v1.get("/receipts/:id", async (c) => {
+  const r = await ownReceipt(c, c.req.param("id"));
+  // API keys run in anyone's scripts and services, so they get the acknowledger's opaque user
+  // ID rather than a display name, which can be an email address.
+  return c.json({ ...toReceipt(r), acknowledgedBy: r.acknowledged_by });
+});
 
 v1.post("/receipts/:id/cancel", async (c) => {
-  const r = await ownReceipt(c, c.req.param("id"));
+  const r = await ownReceipt(c, c.req.param("id"), { body: await flexibleBody(c) });
   const cancelled = await cancelReceipt(c.env, r.id);
   return c.json({ ok: true, cancelled });
 });
@@ -117,7 +129,7 @@ pushoverCompat.onError((err, c) => {
 });
 
 pushoverCompat.post("/messages.json", async (c) => {
-  const body = await flexibleBody(c);
+  const body = await flexibleBody(c, MAX_PUSHOVER_BYTES);
   const { app, user } = await authenticateKey(c, body);
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, body);
   return c.json({ status: 1, request: res.id, ...(res.receipt ? { receipt: res.receipt } : {}) });
@@ -126,13 +138,14 @@ pushoverCompat.post("/messages.json", async (c) => {
 pushoverCompat.get("/receipts/:file", async (c) => {
   const m = /^([a-z0-9]+)\.json$/.exec(c.req.param("file"));
   if (!m) fail(404, "Not found");
-  const r = await ownReceipt(c, m[1]);
+  const r = await ownReceipt(c, m[1], { queryToken: true });
   const s = (ms: number | null) => (ms ? Math.floor(ms / 1000) : 0);
   return c.json({
     status: 1,
     acknowledged: r.acknowledged_at ? 1 : 0,
     acknowledged_at: s(r.acknowledged_at),
-    acknowledged_by: r.acknowledged_by_name ?? "",
+    // Like Pushover's user key: the opaque Flare user ID, the same value the callback gets.
+    acknowledged_by: r.acknowledged_by ?? "",
     last_delivered_at: s(r.last_sent_at),
     expired: r.expired_at || Date.now() >= r.expire_at ? 1 : 0,
     expires_at: s(r.expire_at),
@@ -142,12 +155,13 @@ pushoverCompat.get("/receipts/:file", async (c) => {
 });
 
 pushoverCompat.post("/receipts/:id/cancel.json", async (c) => {
-  const r = await ownReceipt(c, c.req.param("id"));
+  // Pushover clients send the token as a form field.
+  const r = await ownReceipt(c, c.req.param("id"), { body: await flexibleBody(c) });
   await cancelReceipt(c.env, r.id);
   return c.json({ status: 1 });
 });
 
 pushoverCompat.get("/sounds.json", async (c) => {
-  await authenticateKey(c);
+  await authenticateKey(c, undefined, { queryToken: true });
   return c.json({ status: 1, sounds: Object.fromEntries(BUILTIN_SOUNDS.map((s) => [s.slug, s.name])) });
 });
