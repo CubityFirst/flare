@@ -37,7 +37,7 @@ describe("withEffectiveRole", () => {
 
 /** Runs loadSessionUser against a fake database holding one session. */
 async function load(session: { kind: "web" | "mobile"; created_at: number; expires_at: number }, user = baseUser) {
-  const updates: unknown[][] = [];
+  const deletes: unknown[][] = [];
   const db = {
     prepare: (sql: string) => ({
       bind: (...args: unknown[]) => ({
@@ -48,7 +48,7 @@ async function load(session: { kind: "web" | "mobile"; created_at: number; expir
           session_kind: session.kind,
         }),
         run: async () => {
-          if (sql.startsWith("UPDATE sessions")) updates.push(args);
+          if (sql.startsWith("DELETE FROM sessions")) deletes.push(args);
         },
       }),
     }),
@@ -66,7 +66,7 @@ async function load(session: { kind: "web" | "mobile"; created_at: number; expir
   } as unknown as ExecutionContext);
   await Promise.all(pending);
   const body = (await res.json()) as { user: UserRow | null };
-  return { user: body.user, updates, cookie: res.headers.get("set-cookie") };
+  return { user: body.user, deletes, cookie: res.headers.get("set-cookie") };
 }
 
 describe("loadSessionUser", () => {
@@ -80,16 +80,18 @@ describe("loadSessionUser", () => {
     expect(r.user).toBeNull();
   });
 
-  it("doesn't renew a session past its maximum age", async () => {
-    const created = now - 20 * DAY;
-    const r = await load({ kind: "web", created_at: created, expires_at: now + DAY });
+  it("deletes a session found past its maximum age and clears the cookie", async () => {
+    const r = await load({ kind: "web", created_at: now - WEB_MAX_AGE - 1000, expires_at: now + 20 * DAY });
+    expect(r.user).toBeNull();
+    expect(r.deletes).toHaveLength(1);
+    expect(r.cookie).toMatch(/flare_session=;.*Max-Age=0/);
+  });
+
+  it("keeps a session within its maximum age without touching it", async () => {
+    const r = await load({ kind: "web", created_at: now - 20 * DAY, expires_at: now + 10 * DAY });
     expect(r.user?.id).toBe("u1");
-    expect(r.updates).toHaveLength(1);
-    const [expires] = r.updates[0] as [number];
-    expect(expires).toBeLessThanOrEqual(created + WEB_MAX_AGE);
-    // The cookie lasts only as long as the session can.
-    const maxAge = Number(/Max-Age=(\d+)/.exec(r.cookie ?? "")?.[1]);
-    expect(maxAge).toBeLessThanOrEqual(10 * 24 * 3600);
+    expect(r.deletes).toHaveLength(0);
+    expect(r.cookie).toBeNull();
   });
 
   it("returns the user's effective role", async () => {
