@@ -4,6 +4,7 @@ import { BUILTIN_SOUNDS } from "@shared/sounds";
 import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, MAX_PUSHOVER_BYTES, type UserRow, withEffectiveRole } from "../lib/context";
 import { sha256Hex } from "../lib/encoding";
 import { cancelReceipt, getReceipt, toReceipt } from "../lib/receipts";
+import { limitUser } from "../lib/limits";
 import { sendMessage } from "../lib/send";
 
 /**
@@ -76,6 +77,8 @@ export const v1 = new Hono<AppEnv>();
 v1.post("/messages", async (c) => {
   const body = await flexibleBody(c);
   const { app, user } = await authenticateKey(c, body);
+  // Only sends count: receipt polling and cancelling must never be blocked by a busy sender.
+  await limitUser(c.env, user.id);
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, body);
   return c.json(res, 201);
 });
@@ -133,8 +136,16 @@ pushoverCompat.onError((err, c) => {
 pushoverCompat.post("/messages.json", async (c) => {
   const body = await flexibleBody(c, MAX_PUSHOVER_BYTES);
   const { app, user } = await authenticateKey(c, body);
+  // Only sends count: receipt polling and cancelling must never be blocked by a busy sender.
+  await limitUser(c.env, user.id);
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, body);
-  return c.json({ status: 1, request: res.id, ...(res.receipt ? { receipt: res.receipt } : {}) });
+  return c.json({
+    status: 1,
+    request: res.id,
+    ...(res.receipt ? { receipt: res.receipt } : {}),
+    // Not part of Pushover's API; clients that don't know it ignore it.
+    ...(res.warning ? { warning: res.warning } : {}),
+  });
 });
 
 pushoverCompat.get("/receipts/:file", async (c) => {

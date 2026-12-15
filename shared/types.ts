@@ -121,6 +121,8 @@ export interface Receipt {
   acknowledgedBy: string | null;
   lastSentAt: number | null;
   sentCount: number;
+  /** False when the alert went out once without repeating, because too many were already repeating. */
+  repeating: boolean;
   expired: boolean;
   expireAt: number;
   cancelled: boolean;
@@ -179,6 +181,8 @@ export interface SendMessageResponse {
   id: string;
   recipients: number;
   receipt?: string;
+  /** Set when an urgent alert went out once without repeating, saying why. */
+  warning?: string;
 }
 
 /** The JSON payload delivered to the service worker inside each Web Push message. */

@@ -25,6 +25,7 @@ export function toReceipt(r: ReceiptRow & { acknowledged_by_name?: string | null
     acknowledgedBy: r.acknowledged_by_name ?? null,
     lastSentAt: r.last_sent_at,
     sentCount: r.sent_count,
+    repeating: r.retry_seconds > 0,
     expired: r.expired_at !== null || (r.acknowledged_at === null && Date.now() >= r.expire_at),
     expireAt: r.expire_at,
     cancelled: r.cancelled_at !== null,

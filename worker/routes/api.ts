@@ -30,6 +30,7 @@ import {
 } from "../lib/context";
 import { randomId, sha256Hex } from "../lib/encoding";
 import { oidcConfigured } from "../lib/oidc";
+import { limitUser } from "../lib/limits";
 import { acknowledgeReceipt, type ReceiptRow, toReceipt } from "../lib/receipts";
 import { sendMessage } from "../lib/send";
 import { loadSessionUser } from "../lib/session";
@@ -288,6 +289,8 @@ async function loadOwnApp(c: Ctx, id: string): Promise<AppRow> {
 }
 
 api.post("/messages", async (c) => {
+  // Shares the account's limit with its API keys.
+  await limitUser(c.env, c.get("user").id);
   const body = (await jsonBody(c)) as Record<string, unknown>;
   const app = typeof body.app_id === "string" && body.app_id ? await loadOwnApp(c, body.app_id) : null;
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, c.get("user"), app, body);
