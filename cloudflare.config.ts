@@ -87,6 +87,12 @@ export default defineConfig(({ mode }) => {
 				DB: bindings.d1({ name: "flare", id: dev ? LOCAL_D1_ID : PROD_D1_ID }),
 				SOUNDS: bindings.r2({ name: "flare-sounds" }),
 				URGENT: bindings.durableObject({ worker: "flare", exportName: "UrgentAlert" }),
+
+				// Abuse limits (worker/lib/limits.ts; keep the numbers in step with shared/limits.ts).
+				// Namespace IDs are account-wide, so these are numbers no other Worker should pick.
+				// Counted per Cloudflare location.
+				SEND_LIMIT: bindings.rateLimit({ namespace: "7311001", simple: { limit: 120, period: 60 } }),
+				TOKEN_LIMIT: bindings.rateLimit({ namespace: "7311002", simple: { limit: 10, period: 60 } }),
 			},
 			exports: {
 				// Repeats urgent alerts until acknowledged. See worker/durable/urgent.ts.

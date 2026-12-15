@@ -4,6 +4,7 @@ import { BUILTIN_SOUNDS } from "@shared/sounds";
 import { type AppEnv, type AppRow, type Ctx, fail, flexibleBody, MAX_PUSHOVER_BYTES, type UserRow, withEffectiveRole } from "../lib/context";
 import { sha256Hex } from "../lib/encoding";
 import { cancelReceipt, getReceipt, toReceipt } from "../lib/receipts";
+import { limitApiKey } from "../lib/limits";
 import { sendMessage } from "../lib/send";
 
 /**
@@ -35,6 +36,7 @@ async function authenticateKey(c: Ctx, body?: Record<string, unknown>, { queryTo
     .bind(await sha256Hex(key))
     .first<AppRow & { key_id: string; last_used_at: number | null; u_id: string; u_name: string | null; u_created_at: number } & Omit<UserRow, "id" | "name" | "created_at">>();
   if (!row) fail(401, "Invalid API key");
+  await limitApiKey(c.env, row.key_id);
   if (row.status !== "active") fail(403, "The owner of this API key is not active");
 
   const now = Date.now();

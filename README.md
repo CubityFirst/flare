@@ -59,7 +59,6 @@ Builds don't apply database migrations. After adding a file in `migrations/`, ru
 ## Not done yet
 
 - An iOS app
-- Rate limiting per key
 - Quiet hours
 - Attachments and images
 - Per-device priority filters

@@ -5,6 +5,7 @@ import { type AppRow, fail, parse, type UserRow } from "./context";
 import { randomId } from "./encoding";
 import { urgentStub } from "../durable/urgent";
 import { buildPushContent, pushToTargets } from "./push";
+import { mayRepeat } from "./limits";
 
 const intLike = z.union([z.number(), z.string().trim().regex(/^-?\d+$/).transform(Number)]);
 const boolLike = z.union([z.boolean(), z.enum(["1", "0", "true", "false", ""]).transform((v) => v === "1" || v === "true")]);
@@ -148,7 +149,7 @@ export async function sendMessage(
   sender: UserRow,
   app: AppRow | null,
   rawInput: unknown,
-): Promise<SendMessageResponse> {
+): Promise<SendMessageResponse & { warning?: string }> {
   const input = parse(sendSchema, rawInput);
   const priority = (input.priority ?? app?.default_priority ?? 0) as Priority;
   const specs = splitSpecs(input.to, input.user);
@@ -161,6 +162,12 @@ export async function sendMessage(
   const isUrgent = priority === 2;
   const receiptId = isUrgent ? randomId(30) : null;
   const retry = input.retry ?? 60;
+  // Over a cap on repeating alerts, an urgent alert still goes out once, with a receipt, but
+  // doesn't repeat. retry_seconds = 0 marks it as not repeating.
+  const repeat = isUrgent
+    ? await mayRepeat(env, sender, app?.id ?? null, [...recipients].filter(([, r]) => r.notify).map(([id]) => id), now)
+    : null;
+  const repeats = repeat?.ok ?? false;
   const expireAt = now + (input.expire ?? 3600) * 1000;
 
   const stmts: D1PreparedStatement[] = [
@@ -203,7 +210,7 @@ export async function sendMessage(
       env.DB.prepare(
         `INSERT INTO receipts (id, message_id, retry_seconds, expire_at, callback_url, created_at, last_sent_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(receiptId, messageId, retry, expireAt, input.callback ?? null, now, now),
+      ).bind(receiptId, messageId, repeats ? retry : 0, expireAt, input.callback ?? null, now, now),
     );
   }
   await env.DB.batch(stmts);
@@ -229,10 +236,15 @@ export async function sendMessage(
     );
   }
 
-  if (receiptId) {
+  if (receiptId && repeats) {
     const stub = urgentStub(env, receiptId);
     await stub.start(receiptId, retry, expireAt);
   }
 
-  return { id: messageId, recipients: recipients.size, ...(receiptId ? { receipt: receiptId } : {}) };
+  return {
+    id: messageId,
+    recipients: recipients.size,
+    ...(receiptId ? { receipt: receiptId } : {}),
+    ...(repeat && !repeat.ok ? { warning: `Sent once without repeating: ${repeat.reason}` } : {}),
+  };
 }

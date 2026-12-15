@@ -12,6 +12,7 @@ import {
   oidcConfigured,
   startLogin,
 } from "../lib/oidc";
+import { allowTokenExchange } from "../lib/limits";
 import { createMobileSession, createSession, destroySession } from "../lib/session";
 
 const FLOW_COOKIE = "flare_oidc";
@@ -142,6 +143,10 @@ const b64urlSha256 = async (s: string) => b64urlEncode(await crypto.subtle.diges
 
 /** Trades a one-time code from the browser for the app's bearer session token. */
 auth.post("/mobile/token", async (c) => {
+  // Codes are random 256-bit values, but there's no reason to let anyone try many.
+  if (!(await allowTokenExchange(c.env, c.req.header("cf-connecting-ip") ?? "unknown"))) {
+    return c.json({ error: "Too many requests, try again in a minute" }, 429);
+  }
   // A code and a verifier are well under 1 KB; don't read more from an unauthenticated caller.
   const raw = new TextDecoder().decode(await readBodyLimited(c, 4096));
   const body = (() => {
