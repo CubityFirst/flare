@@ -73,6 +73,20 @@ describe("flexibleBody", () => {
 });
 
 describe("content types", () => {
+  it("keeps a stray percent sign in a urlencoded body", async () => {
+    const res = await echo.request("/", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded; charset=ISO-8859-1" },
+      body: "message=/dev/sda1 is at 94% full",
+    });
+    expect(await res.json()).toEqual({ message: "/dev/sda1 is at 94% full" });
+  });
+
+  it("treats an empty body as no fields, even when it claims to be JSON", async () => {
+    const res = await echo.request("/", { method: "POST", headers: { "content-type": "application/json" } });
+    expect(await res.json()).toEqual({});
+  });
+
   it("doesn't grant the multipart allowance to a JSON body that mentions multipart", async () => {
     const res = await echo.request("/", {
       method: "POST",
@@ -109,6 +123,30 @@ describe("Pushover endpoint", () => {
     const res = await pushoverCompat.request(
       "/messages.json",
       { method: "POST", body: "a=1&".repeat(50_000), headers: { "content-type": "application/x-www-form-urlencoded" } },
+      {} as Env,
+    );
+    expect(res.status).toBe(413);
+  });
+
+  it("refuses a large body of many fields whatever content type it claims", async () => {
+    for (const type of ["text/plain", "", "application/octet-stream"]) {
+      const res = await pushoverCompat.request(
+        "/messages.json",
+        { method: "POST", body: "a=1&".repeat(50_000), headers: type ? { "content-type": type } : {} },
+        {} as Env,
+      );
+      expect(res.status).toBe(413);
+    }
+  });
+
+  it("counts multipart parts without trusting the boundary parameter", async () => {
+    const form = new FormData();
+    for (let i = 0; i < 3000; i++) form.append(`f${i}`, "x".repeat(20));
+    const req = new Request("http://x/", { method: "POST", body: form });
+    const type = req.headers.get("content-type")!.replace("; boundary=", "; xboundary=FAKE; boundary=");
+    const res = await pushoverCompat.request(
+      "/messages.json",
+      { method: "POST", body: await req.arrayBuffer(), headers: { "content-type": type } },
       {} as Env,
     );
     expect(res.status).toBe(413);

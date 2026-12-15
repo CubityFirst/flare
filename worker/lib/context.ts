@@ -102,7 +102,7 @@ export function mediaType(c: Ctx): string {
   return (c.req.header("content-type") ?? "").split(";")[0].trim().toLowerCase();
 }
 
-/** Parses a multipart or urlencoded body that has already been read. */
+/** Parses a multipart body that has already been read. */
 export function parseForm(c: Ctx, body: Uint8Array<ArrayBuffer>): Promise<FormData> {
   // Lowercase the media type for the parser, but keep the parameters: the boundary is case-sensitive.
   const contentType = (c.req.header("content-type") ?? "").replace(/^[^;]*/, mediaType(c));
@@ -118,59 +118,49 @@ export async function jsonBody(c: Ctx): Promise<unknown> {
   }
 }
 
-/** How many times any of `bytes` occurs in `body`. */
-function countBytes(body: Uint8Array, ...bytes: number[]): number {
-  let n = 0;
-  for (const b of body) if (bytes.includes(b)) n++;
-  return n;
-}
+/** Most fields a large (attachment-carrying) body may have. */
+const MAX_LARGE_BODY_FIELDS = 1000;
 
-/** How many times `needle` occurs in `body`. */
-function countSequence(body: Uint8Array, needle: Uint8Array): number {
-  if (!needle.length) return 0;
+/**
+ * Whether `body` contains more than `max` matches, counting the positions where `at(i)` is
+ * true. Stops at the first match past `max`, so it's a single pass at most.
+ */
+function moreThan(body: Uint8Array, max: number, at: (i: number) => boolean): boolean {
   let n = 0;
-  for (let i = body.indexOf(needle[0]); i !== -1 && i <= body.length - needle.length; i = body.indexOf(needle[0], i + 1)) {
-    let match = true;
-    for (let j = 1; j < needle.length && match; j++) match = body[i + j] === needle[j];
-    if (match) n++;
-  }
-  return n;
+  for (let i = 0; i < body.length; i++) if (at(i) && ++n > max) return true;
+  return false;
 }
 
 /**
  * A body past the normal message size is only there to carry an attachment, which is one big
- * field. Refuse large bodies made of many small fields instead: parsing those into objects
- * costs far more memory than their size, and this runs before the API key is checked.
+ * field. Refuse large bodies made of many small fields: parsing those into objects costs far
+ * more memory than their size, and this runs before the API key is checked. `format` is how
+ * the body will actually be parsed, not what the client claimed.
  */
-function assertFewFields(c: Ctx, type: string, body: Uint8Array) {
+function assertFewFields(format: "json" | "urlencoded" | "multipart", body: Uint8Array) {
   if (body.byteLength <= MAX_MESSAGE_BYTES) return;
-  let fields: number;
-  if (type === "multipart/form-data") {
-    const boundary = /boundary="?([^";]+)"?/i.exec(c.req.header("content-type") ?? "")?.[1] ?? "";
-    fields = countSequence(body, new TextEncoder().encode(`--${boundary}`));
-  } else if (type === "application/x-www-form-urlencoded") {
-    fields = countBytes(body, 0x26); // &
-  } else {
-    // JSON: commas and brackets. Base64 contains none, and a 4,096-character message only a few thousand.
-    fields = countBytes(body, 0x2c, 0x7b, 0x5b) / 10;
-  }
-  if (fields > 1000) fail(413, "Too many fields in a large request");
+  const tooMany =
+    format === "multipart"
+      ? // Every part after the first starts on a new line with "--" and the boundary, whatever
+        // the boundary is, so counting "\n--" bounds the number of parts.
+        moreThan(body, MAX_LARGE_BODY_FIELDS, (i) => body[i] === 0x0a && body[i + 1] === 0x2d && body[i + 2] === 0x2d)
+      : format === "urlencoded"
+        ? moreThan(body, MAX_LARGE_BODY_FIELDS, (i) => body[i] === 0x26) // &
+        : // JSON: base64 has no commas or brackets, and a 4,096-character message only a few thousand.
+          moreThan(body, MAX_LARGE_BODY_FIELDS * 10, (i) => body[i] === 0x2c || body[i] === 0x7b || body[i] === 0x5b);
+  if (tooMany) fail(413, "Too many fields in a large request");
 }
 
 /** Accepts JSON, urlencoded or multipart bodies (for Pushover-style clients and curl -F). */
 export async function flexibleBody(c: Ctx, max = MAX_MESSAGE_BYTES): Promise<Record<string, unknown>> {
   const type = mediaType(c);
   const body = await readBodyLimited(c, max);
-  assertFewFields(c, type, body);
-  const text = () => new TextDecoder().decode(body);
-  if (type === "application/json") {
-    try {
-      return JSON.parse(text()) as Record<string, unknown>;
-    } catch {
-      fail(400, "Invalid JSON body");
-    }
-  }
-  if (type === "application/x-www-form-urlencoded" || type === "multipart/form-data") {
+  // An empty body is fine: the request may authenticate with a header (receipt cancellation).
+  if (body.byteLength === 0) return {};
+  const text = new TextDecoder().decode(body);
+
+  if (type === "multipart/form-data") {
+    assertFewFields("multipart", body);
     const form = await parseForm(c, body);
     const out: Record<string, unknown> = {};
     form.forEach((v, k) => {
@@ -178,16 +168,19 @@ export async function flexibleBody(c: Ctx, max = MAX_MESSAGE_BYTES): Promise<Rec
     });
     return out;
   }
-  // No usable content type: accept a JSON object or urlencoded text.
-  const raw = text();
-  if (raw.trim().startsWith("{")) {
+  // JSON when declared, or when an undeclared body looks like it; urlencoded otherwise. Urlencoded
+  // goes through URLSearchParams rather than the runtime's form parser, which in Workers rejects
+  // non-UTF-8 charsets and drops a stray "%" ("94% full").
+  const json = type === "application/json" || (type !== "application/x-www-form-urlencoded" && text.trim().startsWith("{"));
+  assertFewFields(json ? "json" : "urlencoded", body);
+  if (json) {
     try {
-      return JSON.parse(raw);
+      return JSON.parse(text) as Record<string, unknown>;
     } catch {
       fail(400, "Invalid JSON body");
     }
   }
-  return Object.fromEntries(new URLSearchParams(raw));
+  return Object.fromEntries(new URLSearchParams(text));
 }
 
 export const now = () => Date.now();
