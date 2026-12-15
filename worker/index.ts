@@ -5,6 +5,7 @@ import { api, INVITE_TTL } from "./routes/api";
 import { MOBILE_MAX_AGE, WEB_MAX_AGE } from "./lib/session";
 import { auth } from "./routes/auth";
 import { pushoverCompat, v1 } from "./routes/v1";
+import { wellKnown } from "./routes/well-known";
 
 export { UrgentAlert } from "./durable/urgent";
 
@@ -23,6 +24,7 @@ app.route("/api/v1", v1);
 app.route("/api", api);
 app.route("/auth", auth);
 app.route("/1", pushoverCompat);
+app.route("/.well-known", wellKnown);
 
 async function cleanup(env: Env) {
   const now = Date.now();

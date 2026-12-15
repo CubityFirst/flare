@@ -60,6 +60,16 @@ const DEPLOYMENT = {
 
 	/** Contact for Web Push services, a mailto: or https: URL. */
 	vapidSubject: "mailto:admin@cubityfir.st",
+
+	/**
+	 * The Android app, for the App Link that hands a finished sign-in back to it
+	 * (/.well-known/assetlinks.json). The package name is `android.package` in
+	 * mobile/app.config.ts. The fingerprints are SHA-256 of the certificates that sign the
+	 * builds people install: `keytool -list -v -keystore <your upload key>`, or
+	 * `keytool -printcert -jarfile flare.apk`. Leave the list empty if you don't ship the app.
+	 */
+	androidPackage: "st.cubityfir.flare",
+	androidCertSha256: ["57:11:79:48:FE:5F:3C:B3:EC:94:EF:55:A3:D9:BE:22:DE:40:DE:47:86:93:0F:B5:72:39:9E:45:AD:2B:2C:23"],
 };
 // ============================================================================================
 
@@ -81,7 +91,7 @@ export default defineConfig(({ mode }) => {
 			// run in the Worker first; everything else falls back to index.html.
 			assets: {
 				notFoundHandling: "single-page-application",
-				runWorkerFirst: ["/api/*", "/auth/*", "/1/*"],
+				runWorkerFirst: ["/api/*", "/auth/*", "/1/*", "/.well-known/assetlinks.json"],
 			},
 			domains: [DEPLOYMENT.domain],
 
@@ -114,6 +124,8 @@ export default defineConfig(({ mode }) => {
 				VAPID_PUBLIC_KEY: bindings.secret(),
 				VAPID_PRIVATE_KEY: bindings.secret(),
 				VAPID_SUBJECT: bindings.text(DEPLOYMENT.vapidSubject),
+				ANDROID_PACKAGE: bindings.text(DEPLOYMENT.androidPackage),
+				ANDROID_CERT_SHA256: bindings.text(DEPLOYMENT.androidCertSha256.join(",")),
 				RETENTION_DAYS: bindings.text("30"),
 
 				// Production: DEPLOYMENT.d1Id. Apply migrations with `npm run db:migrate:remote`.
