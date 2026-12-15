@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import { CodeBlock } from "@/components/copy-button";
 import { PageHeader } from "@/components/page";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -27,7 +28,11 @@ export function DocsPage() {
         <section className="space-y-3">
           <h2 className="text-lg font-semibold">Authentication</h2>
           <p className="text-muted-foreground">
-            Create an app on the <strong>Apps &amp; API keys</strong> page and use its key as a bearer token. You can also pass it
+            Create an app on the{" "}
+            <Link className="font-medium text-foreground underline underline-offset-4" to="/apps">
+              Apps &amp; API keys
+            </Link>{" "}
+            page and use its key as a bearer token. You can also pass it
             as an <code>X-API-Key</code> header or a <code>token</code> field in the body. Keys in the URL (<code>?token=</code>) are
             refused, because URLs end up in logs, except on the Pushover-compatible <code>GET</code> endpoints, which have no other
             way to send one. Send requests are limited to 64 KB, or 8 MB on the Pushover endpoint, where clients may attach an
@@ -113,7 +118,7 @@ requests.post(
               </TableHeader>
               <TableBody>
                 {PARAMS.map(([field, type, desc]) => (
-                  <TableRow key={field}>
+                  <TableRow key={field} className="*:align-top">
                     <TableCell className="font-mono text-xs">{field}</TableCell>
                     <TableCell className="text-xs whitespace-nowrap text-muted-foreground">{type}</TableCell>
                     <TableCell className="text-xs whitespace-normal">{desc}</TableCell>

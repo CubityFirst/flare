@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   Siren,
   Trash2,
+  TriangleAlert,
   Volume2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
@@ -18,6 +19,7 @@ import { toast } from "sonner";
 import type { FeedItem } from "@shared/types";
 import { PageHeader } from "@/components/page";
 import { PriorityIcon, priorityAccent } from "@/components/priority";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -108,9 +110,9 @@ function FeedRow({
       <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              {item.priority !== 0 && <PriorityIcon priority={item.priority} className="shrink-0" />}
-              <h3 className={cn("truncate text-sm", unread ? "font-semibold" : "font-medium")}>
+            <div className="flex items-start gap-1.5">
+              {item.priority !== 0 && <PriorityIcon priority={item.priority} className="mt-0.5 shrink-0" />}
+              <h3 className={cn("min-w-0 text-sm wrap-anywhere", unread ? "font-semibold" : "font-medium")}>
                 {item.title || item.appName || "Message"}
               </h3>
             </div>
@@ -121,7 +123,14 @@ function FeedRow({
           </time>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon-xs" aria-label="Message actions" onClick={(e) => e.stopPropagation()}>
+              {/* A missed tap marks the message read, so phones get a 44px hit area around the 24px button. */}
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="relative max-sm:after:absolute max-sm:after:-inset-2.5"
+                aria-label="Message actions"
+                onClick={(e) => e.stopPropagation()}
+              >
                 <MoreHorizontal />
               </Button>
             </DropdownMenuTrigger>
@@ -257,7 +266,9 @@ export function FeedPage() {
     <>
       <PageHeader
         title="Feed"
-        description={unread ? `${unread} unread` : "You're all caught up"}
+        description={
+          feed.isPending ? "Loading messages…" : feed.isError ? undefined : unread ? `${unread} unread` : "You're all caught up"
+        }
         actions={
           <>
             <Button variant="outline" size="sm" disabled={!unread || markAll.isPending} onClick={() => markAll.mutate()}>
@@ -311,7 +322,22 @@ export function FeedPage() {
       {feed.isPending ? (
         <FeedSkeleton />
       ) : feed.isError ? (
-        <p className="text-sm text-destructive">{errorMessage(feed.error)}</p>
+        <Alert>
+          <TriangleAlert />
+          <AlertTitle>Couldn't load messages</AlertTitle>
+          <AlertDescription>
+            <p>{errorMessage(feed.error)}</p>
+            <Button
+              variant="outline"
+              size="sm"
+              className="text-foreground"
+              disabled={feed.isFetching}
+              onClick={() => void feed.refetch()}
+            >
+              {feed.isFetching ? "Trying again…" : "Try again"}
+            </Button>
+          </AlertDescription>
+        </Alert>
       ) : items.length === 0 ? (
         <Empty className="border border-dashed">
           <EmptyHeader>
