@@ -80,19 +80,18 @@ export async function cancelReceipt(env: Env, id: string) {
 }
 
 async function runCallback(env: Env, id: string) {
-  const r = await env.DB.prepare(
-    `SELECT r.callback_url, r.acknowledged_at, r.message_id, u.email FROM receipts r
-     LEFT JOIN users u ON u.id = r.acknowledged_by WHERE r.id = ?`,
-  )
+  const r = await env.DB.prepare("SELECT callback_url, acknowledged_at, acknowledged_by, message_id FROM receipts WHERE id = ?")
     .bind(id)
-    .first<{ callback_url: string | null; acknowledged_at: number; message_id: string; email: string | null }>();
+    .first<{ callback_url: string | null; acknowledged_at: number; acknowledged_by: string | null; message_id: string }>();
   if (!r?.callback_url) return;
   const body = new URLSearchParams({
     receipt: id,
     request: r.message_id,
     acknowledged: "1",
     acknowledged_at: String(Math.floor(r.acknowledged_at / 1000)),
-    acknowledged_by: r.email ?? "",
+    // The callback URL can be any third-party service, so send the user's opaque Flare ID (like
+    // Pushover's user key) rather than their email address.
+    acknowledged_by: r.acknowledged_by ?? "",
   });
   const res = await fetch(r.callback_url, {
     method: "POST",

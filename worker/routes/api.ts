@@ -15,7 +15,7 @@ import type {
   User,
 } from "@shared/types";
 import { z } from "zod";
-import { type AppEnv, type AppRow, type Ctx, fail, jsonBody, parse, type UserRow } from "../lib/context";
+import { type AppEnv, type AppRow, type Ctx, fail, jsonBody, parse, parseForm, readBodyLimited, type UserRow } from "../lib/context";
 import { randomId, sha256Hex } from "../lib/encoding";
 import { oidcConfigured } from "../lib/oidc";
 import { acknowledgeReceipt, type ReceiptRow, toReceipt } from "../lib/receipts";
@@ -793,7 +793,11 @@ api.get("/sounds", async (c) => {
 
 api.post("/sounds", async (c) => {
   const user = c.get("user");
-  const form = await c.req.parseBody();
+  // Leave room for the multipart framing and the name field around a maximum-size file.
+  const contentType = c.req.header("content-type") ?? "";
+  if (!contentType.includes("multipart/form-data")) fail(400, "Upload the sound as multipart/form-data");
+  const body = await readBodyLimited(c, MAX_SOUND_BYTES + 64 * 1024);
+  const form = Object.fromEntries((await parseForm(body, contentType)).entries());
   const file = form.file;
   if (!(file instanceof File)) fail(400, "file is required");
   if (file.size > MAX_SOUND_BYTES) fail(400, "Sounds must be 1 MB or smaller");

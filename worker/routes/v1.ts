@@ -8,16 +8,23 @@ import { sendMessage } from "../lib/send";
 
 /**
  * Authenticates an API key from `Authorization: Bearer <key>`, `X-API-Key`, or a `token`
- * field (Pushover style), and sets `app` and `user` (the app owner).
+ * body field (Pushover style), and sets `app` and `user` (the app owner).
+ *
+ * A `?token=` query parameter is only accepted where `queryToken` is set: the Pushover GET
+ * endpoints, whose clients have no other way to send it. Elsewhere it's refused, because URLs
+ * end up in logs and browser history.
  */
-async function authenticateKey(c: Ctx, body?: Record<string, unknown>) {
+async function authenticateKey(c: Ctx, body?: Record<string, unknown>, { queryToken = false } = {}) {
   const header = c.req.header("authorization");
   const key =
     (header?.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : undefined) ??
     c.req.header("x-api-key") ??
     (typeof body?.token === "string" ? body.token : undefined) ??
-    c.req.query("token");
-  if (!key) fail(401, "API key required (Authorization: Bearer <key>)");
+    (queryToken ? c.req.query("token") : undefined);
+  if (!key) {
+    if (c.req.query("token")) fail(401, "Send the API key in the Authorization header, not the URL");
+    fail(401, "API key required (Authorization: Bearer <key>)");
+  }
 
   const row = await c.env.DB.prepare(
     `SELECT k.id AS key_id, k.last_used_at, a.*, u.id AS u_id, u.oidc_iss, u.oidc_sub, u.email, u.name AS u_name, u.picture,
@@ -87,8 +94,8 @@ v1.get("/sounds", async (c) => {
   });
 });
 
-async function ownReceipt(c: Ctx, id: string) {
-  const { app, user } = await authenticateKey(c);
+async function ownReceipt(c: Ctx, id: string, { queryToken = false } = {}) {
+  const { app, user } = await authenticateKey(c, undefined, { queryToken });
   const r = await getReceipt(c.env, id);
   // Any key belonging to the same owner can read/cancel, so rotating keys doesn't orphan receipts.
   if (!r || (r.app_id !== app.id && r.sender_user_id !== user.id)) fail(404, "Receipt not found");
@@ -126,7 +133,7 @@ pushoverCompat.post("/messages.json", async (c) => {
 pushoverCompat.get("/receipts/:file", async (c) => {
   const m = /^([a-z0-9]+)\.json$/.exec(c.req.param("file"));
   if (!m) fail(404, "Not found");
-  const r = await ownReceipt(c, m[1]);
+  const r = await ownReceipt(c, m[1], { queryToken: true });
   const s = (ms: number | null) => (ms ? Math.floor(ms / 1000) : 0);
   return c.json({
     status: 1,
@@ -148,6 +155,6 @@ pushoverCompat.post("/receipts/:id/cancel.json", async (c) => {
 });
 
 pushoverCompat.get("/sounds.json", async (c) => {
-  await authenticateKey(c);
+  await authenticateKey(c, undefined, { queryToken: true });
   return c.json({ status: 1, sounds: Object.fromEntries(BUILTIN_SOUNDS.map((s) => [s.slug, s.name])) });
 });

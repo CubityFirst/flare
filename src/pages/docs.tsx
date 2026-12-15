@@ -28,7 +28,9 @@ export function DocsPage() {
           <h2 className="text-lg font-semibold">Authentication</h2>
           <p className="text-muted-foreground">
             Create an app on the <strong>Apps &amp; API keys</strong> page and use its key as a bearer token. You can also pass it
-            as an <code>X-API-Key</code> header or a <code>token</code> field.
+            as an <code>X-API-Key</code> header or a <code>token</code> field in the body. Keys in the URL (<code>?token=</code>) are
+            refused, because URLs end up in logs, except on the Pushover-compatible <code>GET</code> endpoints, which have no other
+            way to send one. Request bodies are limited to 64 KB (6 MB for multipart).
           </p>
         </section>
 
@@ -140,7 +142,7 @@ curl -X POST ${origin}/api/v1/receipts/$RECEIPT/cancel -H "Authorization: Bearer
           />
           <p className="text-muted-foreground">
             If you set <code>callback</code>, Flare POSTs <code>receipt</code>, <code>acknowledged=1</code>,{" "}
-            <code>acknowledged_at</code> (Unix seconds) and <code>acknowledged_by</code> (email) to it, form-encoded.
+            <code>acknowledged_at</code> (Unix seconds) and <code>acknowledged_by</code> (the acknowledging user's Flare ID, not their email) to it, form-encoded.
           </p>
         </section>
 
