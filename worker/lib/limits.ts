@@ -39,47 +39,66 @@ export function allowTokenExchange(env: Env, ip: string): Promise<boolean> {
   return allowed((env as Env & { TOKEN_LIMIT?: Limiter }).TOKEN_LIMIT, `ip:${ip}`);
 }
 
-const ACTIVE = `r.retry_seconds > 0 AND r.acknowledged_at IS NULL AND r.cancelled_at IS NULL
-  AND r.expired_at IS NULL AND r.expire_at > ?`;
-
 /**
- * Whether a new urgent alert may repeat, or would pass one of the caps on repeating alerts.
- * Over a cap, the alert is still delivered and acknowledgeable once; it just doesn't repeat.
- * Each repeating alert keeps a Durable Object timer running, and repeats are what make an
- * alarm hard to ignore, so these caps bound both cost and abuse.
+ * Caps on urgent alerts that repeat at once. Each repeating alert keeps a Durable Object timer
+ * running, and repeats are what make an alarm hard to ignore, so the caps bound both cost and
+ * abuse. Over a cap, the alert is still delivered once with a receipt; it just doesn't repeat.
+ *
+ * Returns the INSERT for a new receipt whose `retry_seconds` is the requested retry while every
+ * cap has room, and 0 (not repeating) otherwise. It must run in the same D1 batch as the
+ * message and its deliveries: a batch is one transaction and D1 runs one writer at a time, so
+ * concurrent sends can't all see room under a cap and all start repeating.
  */
-export async function mayRepeat(
+export function insertReceiptStatement(
   env: Env,
-  sender: { id: string },
-  appId: string | null,
-  recipientIds: string[],
-  now = Date.now(),
-): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const counts = await env.DB.prepare(
-    `SELECT
-       (SELECT COUNT(*) FROM receipts r JOIN messages m ON m.id = r.message_id WHERE m.app_id = ? AND ${ACTIVE}) AS app_n,
-       (SELECT COUNT(*) FROM receipts r JOIN messages m ON m.id = r.message_id WHERE m.sender_user_id = ? AND ${ACTIVE}) AS sender_n`,
-  )
-    .bind(appId, now, sender.id, now)
-    .first<{ app_n: number; sender_n: number }>();
-  if (appId && (counts?.app_n ?? 0) >= MAX_REPEATING_PER_APP) {
-    return { ok: false, reason: `this app already has ${MAX_REPEATING_PER_APP} repeating urgent alerts` };
-  }
-  if ((counts?.sender_n ?? 0) >= MAX_REPEATING_PER_SENDER) {
-    return { ok: false, reason: `you already have ${MAX_REPEATING_PER_SENDER} repeating urgent alerts` };
-  }
-  for (let i = 0; i < recipientIds.length; i += 90) {
-    const chunk = recipientIds.slice(i, i + 90);
-    const busy = await env.DB.prepare(
-      `SELECT d.user_id FROM receipts r JOIN messages m ON m.id = r.message_id JOIN deliveries d ON d.message_id = r.message_id
-       WHERE m.sender_user_id = ? AND ${ACTIVE} AND d.user_id IN (${chunk.map(() => "?").join(",")})
-       GROUP BY d.user_id HAVING COUNT(*) >= ? LIMIT 1`,
-    )
-      .bind(sender.id, now, ...chunk, MAX_REPEATING_PER_RECIPIENT)
-      .first<{ user_id: string }>();
-    if (busy) {
-      return { ok: false, reason: `a recipient already has ${MAX_REPEATING_PER_RECIPIENT} repeating urgent alerts from you` };
-    }
-  }
-  return { ok: true };
+  r: {
+    id: string;
+    messageId: string;
+    senderId: string;
+    appId: string | null;
+    retry: number;
+    expireAt: number;
+    callback: string | null;
+    now: number;
+  },
+): D1PreparedStatement {
+  // An alert counts while it can still repeat. The new message's own receipt doesn't exist yet.
+  const active = `r.retry_seconds > 0 AND r.acknowledged_at IS NULL AND r.cancelled_at IS NULL
+    AND r.expired_at IS NULL AND r.expire_at > ?`;
+  return env.DB.prepare(
+    `INSERT INTO receipts (id, message_id, retry_seconds, expire_at, callback_url, created_at, last_sent_at)
+     VALUES (?, ?, CASE WHEN
+       (? IS NULL OR (SELECT COUNT(*) FROM receipts r JOIN messages m ON m.id = r.message_id
+                      WHERE m.app_id = ? AND ${active}) < ${MAX_REPEATING_PER_APP})
+       AND (SELECT COUNT(*) FROM receipts r JOIN messages m ON m.id = r.message_id
+            WHERE m.sender_user_id = ? AND ${active}) < ${MAX_REPEATING_PER_SENDER}
+       AND NOT EXISTS (
+         SELECT 1 FROM receipts r JOIN messages m ON m.id = r.message_id JOIN deliveries d ON d.message_id = r.message_id
+         WHERE m.sender_user_id = ? AND d.notify = 1 AND ${active}
+           AND d.user_id IN (SELECT user_id FROM deliveries WHERE message_id = ? AND notify = 1)
+         GROUP BY d.user_id HAVING COUNT(*) >= ${MAX_REPEATING_PER_RECIPIENT})
+     THEN ? ELSE 0 END, ?, ?, ?, ?)
+     RETURNING retry_seconds`,
+  ).bind(
+    r.id,
+    r.messageId,
+    r.appId,
+    r.appId,
+    r.now,
+    r.senderId,
+    r.now,
+    r.senderId,
+    r.now,
+    r.messageId,
+    r.retry,
+    r.expireAt,
+    r.callback,
+    r.now,
+    r.now,
+  );
 }
+
+/** Explains an urgent alert that went out without repeating. */
+export const NOT_REPEATING_WARNING =
+  `Sent once without repeating: too many urgent alerts are already repeating (at most ${MAX_REPEATING_PER_APP} per app, ` +
+  `${MAX_REPEATING_PER_SENDER} per sender and ${MAX_REPEATING_PER_RECIPIENT} from one sender to any one recipient).`;

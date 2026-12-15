@@ -110,7 +110,9 @@ export default function Item() {
             {pendingAck ? (
               <>
                 <Text style={{ color: c.muted, fontSize: 14, lineHeight: 20 }}>
-                  This alert keeps repeating until someone acknowledges it.
+                  {receipt.repeating
+                    ? "This alert keeps repeating until someone acknowledges it."
+                    : "This alert won't repeat: too many alerts were already repeating."}
                 </Text>
                 <Button
                   title="Acknowledge"

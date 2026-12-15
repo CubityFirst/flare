@@ -3,13 +3,16 @@ import { describe, expect, it, vi } from "vitest";
 // The routes import the urgent-alert Durable Object, whose base class only exists in the Workers runtime.
 vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
 
+import { readdirSync, readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import type { AppRow, UserRow } from "../worker/lib/context";
 import {
   allowTokenExchange,
   MAX_REPEATING_PER_APP,
   MAX_REPEATING_PER_RECIPIENT,
   MAX_REPEATING_PER_SENDER,
-  mayRepeat,
 } from "../worker/lib/limits";
+import { sendMessage } from "../worker/lib/send";
 import { pushoverCompat, v1 } from "../worker/routes/v1";
 
 /** A rate limiter that allows `n` calls per key. */
@@ -85,36 +88,135 @@ describe("token exchange rate limit", () => {
   });
 });
 
-describe("caps on repeating urgent alerts", () => {
-  /** A database reporting these counts of active repeating alerts. */
-  function db(app: number, sender: number, busyRecipient: string | null = null) {
-    return {
-      DB: {
-        prepare: (sql: string) => ({
-          bind: () => ({
-            first: async () => (sql.includes("app_n") ? { app_n: app, sender_n: sender } : busyRecipient ? { user_id: busyRecipient } : null),
-          }),
-        }),
+/**
+ * A D1 stand-in over Node's built-in SQLite with the real migrations, so the cap's SQL runs
+ * for real. `batch` runs in a transaction, like D1.
+ */
+function sqliteEnv() {
+  const db = new DatabaseSync(":memory:");
+  for (const f of readdirSync("migrations").sort()) db.exec(readFileSync(`migrations/${f}`, "utf8"));
+  const statement = (sql: string, args: unknown[] = []) => ({
+    bind: (...a: unknown[]) => statement(sql, a),
+    first: async () => (db.prepare(sql).get(...(args as never[])) as unknown) ?? null,
+    all: async () => ({ results: db.prepare(sql).all(...(args as never[])) }),
+    run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...(args as never[])).changes) } }),
+    exec: () => ({ results: db.prepare(sql).all(...(args as never[])) }),
+  });
+  const started: string[] = [];
+  const env = {
+    DB: {
+      prepare: (sql: string) => statement(sql),
+      batch: async (stmts: ReturnType<typeof statement>[]) => {
+        db.exec("BEGIN");
+        try {
+          const out = stmts.map((s) => s.exec());
+          db.exec("COMMIT");
+          return out;
+        } catch (e) {
+          db.exec("ROLLBACK");
+          throw e;
+        }
       },
-    } as unknown as Env;
+    },
+    URGENT: {
+      idFromName: (name: string) => name,
+      get: (id: string) => ({ start: async () => void started.push(id) }),
+    },
+  } as unknown as Env;
+  return { db, env, started };
+}
+
+const ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
+
+function user(id: string): UserRow {
+  return { id, oidc_iss: "i", oidc_sub: id, email: `${id}@example.com`, name: id, picture: null, role: "user", status: "active", created_at: 0, last_login_at: Date.now() };
+}
+
+function setup() {
+  const t = sqliteEnv();
+  for (const id of ["alice", "bob", "carol"]) {
+    const u = user(id);
+    t.db.prepare("INSERT INTO users (id, oidc_iss, oidc_sub, email, role, status, created_at) VALUES (?, ?, ?, ?, 'user', 'active', 0)").run(u.id, u.oidc_iss, u.oidc_sub, u.email);
   }
+  t.db.prepare("INSERT INTO groups (id, slug, name, created_at) VALUES ('g1', 'oncall', 'On call', 0)").run();
+  for (const id of ["alice", "bob", "carol"]) {
+    t.db.prepare("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('g1', ?, 0)").run(id);
+  }
+  const app = (id: string, owner: string): AppRow => {
+    t.db.prepare("INSERT INTO apps (id, user_id, name, created_at) VALUES (?, ?, ?, 0)").run(id, owner, id);
+    return { id, user_id: owner, name: id, description: null, default_sound: null, default_priority: 0, created_at: 0 };
+  };
+  const urgent = (sender: string, a: AppRow | null, to: string) =>
+    sendMessage(t.env, ctx, user(sender), a, { message: "Down", priority: 2, to });
+  return { ...t, app, urgent };
+}
 
-  it("allows repeats under every cap", async () => {
-    expect(await mayRepeat(db(0, 0), { id: "u1" }, "a1", ["u2"])).toEqual({ ok: true });
+describe("caps on repeating urgent alerts", () => {
+  it("stops repeating at the per-app cap, but still delivers with a receipt", async () => {
+    const t = setup();
+    const a = t.app("a1", "alice");
+    const results = [];
+    for (let i = 0; i <= MAX_REPEATING_PER_APP; i++) {
+      // A different recipient each time, so only the app cap applies.
+      t.db.prepare("INSERT INTO users (id, oidc_iss, oidc_sub, email, role, status, created_at) VALUES (?, 'i', ?, ?, 'user', 'active', 0)").run(`u${i}`, `u${i}`, `u${i}@example.com`);
+      t.db.prepare("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('g1', ?, 0)").run(`u${i}`);
+      results.push(await t.urgent("alice", a, `user:u${i}@example.com`));
+    }
+    expect(results.slice(0, MAX_REPEATING_PER_APP).every((r) => !r.warning)).toBe(true);
+    const over = results[MAX_REPEATING_PER_APP];
+    expect(over.receipt).toBeTruthy();
+    expect(over.warning).toMatch(/without repeating/);
+    // Another app of the same sender still repeats.
+    expect((await t.urgent("alice", t.app("a2", "alice"), "user:u0@example.com")).warning).toBeUndefined();
   });
 
-  it("stops repeats at the per-app cap", async () => {
-    const r = await mayRepeat(db(MAX_REPEATING_PER_APP, 0), { id: "u1" }, "a1", ["u2"]);
-    expect(r.ok).toBe(false);
+  it("stops repeating after five alerts from one sender to the same recipient", async () => {
+    const t = setup();
+    const a = t.app("a1", "alice");
+    for (let i = 0; i < MAX_REPEATING_PER_RECIPIENT; i++) {
+      expect((await t.urgent("alice", a, "user:bob@example.com")).warning).toBeUndefined();
+    }
+    const over = await t.urgent("alice", a, "user:bob@example.com");
+    expect(over.receipt).toBeTruthy();
+    expect(over.warning).toMatch(/without repeating/);
+    expect(t.started).toHaveLength(MAX_REPEATING_PER_RECIPIENT);
+    const row = t.db.prepare("SELECT retry_seconds FROM receipts WHERE id = ?").get(over.receipt!) as { retry_seconds: number };
+    expect(row.retry_seconds).toBe(0);
+
+    // Another sender still gets through to Bob, and Alice still reaches Carol.
+    expect((await t.urgent("carol", t.app("c1", "carol"), "user:bob@example.com")).warning).toBeUndefined();
+    expect((await t.urgent("alice", a, "user:carol@example.com")).warning).toBeUndefined();
   });
 
-  it("stops repeats at the per-sender cap, with or without an app", async () => {
-    expect((await mayRepeat(db(0, MAX_REPEATING_PER_SENDER), { id: "u1" }, "a1", ["u2"])).ok).toBe(false);
-    expect((await mayRepeat(db(0, MAX_REPEATING_PER_SENDER), { id: "u1" }, null, ["u2"])).ok).toBe(false);
+  it("frees a slot once an alert is acknowledged", async () => {
+    const t = setup();
+    const a = t.app("a1", "alice");
+    const first = await t.urgent("alice", a, "user:bob@example.com");
+    for (let i = 1; i < MAX_REPEATING_PER_RECIPIENT; i++) await t.urgent("alice", a, "user:bob@example.com");
+    t.db.prepare("UPDATE receipts SET acknowledged_at = 1 WHERE id = ?").run(first.receipt!);
+    expect((await t.urgent("alice", a, "user:bob@example.com")).warning).toBeUndefined();
   });
 
-  it("stops repeats when a recipient already has too many from this sender", async () => {
-    const r = await mayRepeat(db(0, 0, "u2"), { id: "u1" }, "a1", ["u2"]);
-    expect(r).toEqual({ ok: false, reason: expect.stringContaining(String(MAX_REPEATING_PER_RECIPIENT)) });
+  it("doesn't count deliveries to a recipient who muted the group", async () => {
+    const t = setup();
+    t.db.prepare("UPDATE group_members SET muted = 1 WHERE user_id = 'bob'").run();
+    const a = t.app("a1", "alice");
+    for (let i = 0; i < MAX_REPEATING_PER_RECIPIENT; i++) await t.urgent("alice", a, "group:oncall");
+    // Bob got those only in his feed, so a direct alert to him still repeats.
+    const direct = await t.urgent("alice", t.app("a2", "alice"), "user:bob@example.com");
+    expect(direct.warning).toBeUndefined();
+  });
+
+  it("stops repeating at the per-sender cap across apps", async () => {
+    const t = setup();
+    let warned = 0;
+    for (let i = 0; i < MAX_REPEATING_PER_SENDER + 1; i++) {
+      // A fresh app and recipient each time, so only the per-sender cap applies.
+      t.db.prepare("INSERT INTO users (id, oidc_iss, oidc_sub, email, role, status, created_at) VALUES (?, 'i', ?, ?, 'user', 'active', 0)").run(`u${i}`, `u${i}`, `u${i}@example.com`);
+      t.db.prepare("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('g1', ?, 0)").run(`u${i}`);
+      const res = await t.urgent("alice", t.app(`app${i}`, "alice"), `user:u${i}@example.com`);
+      if (res.warning) warned++;
+    }
+    expect(warned).toBe(1);
   });
 });

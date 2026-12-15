@@ -120,9 +120,9 @@ export function SendPage() {
   const send = useMutation({
     mutationFn: () => api.send({ ...body, message }),
     onSuccess: (res) => {
-      toast.success(`Sent to ${res.recipients} ${res.recipients === 1 ? "person" : "people"}`, {
-        description: res.receipt ? `Receipt ${res.receipt}` : undefined,
-      });
+      const sent = `Sent to ${res.recipients} ${res.recipients === 1 ? "person" : "people"}`;
+      if (res.warning) toast.warning(sent, { description: res.warning });
+      else toast.success(sent, { description: res.receipt ? `Receipt ${res.receipt}` : undefined });
       setMessage("");
       setTitle("");
       void qc.invalidateQueries({ queryKey: ["feed"] });

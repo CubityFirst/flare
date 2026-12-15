@@ -186,7 +186,7 @@ function FeedRow({
                   <CheckCheck /> Acknowledge
                 </Button>
                 <span className="text-xs text-muted-foreground">
-                  Repeating until acknowledged · sent {item.receipt.sentCount}×
+                  {item.receipt.repeating ? "Repeating until acknowledged" : "Not repeating"} · sent {item.receipt.sentCount}×
                 </span>
               </>
             ) : (
