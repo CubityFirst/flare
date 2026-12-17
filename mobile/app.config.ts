@@ -10,6 +10,9 @@ import type { ExpoConfig } from "expo/config";
  */
 const googleServicesFile = existsSync("./google-services.json") ? "./google-services.json" : undefined;
 
+/** CI sets this to the run number so every published APK installs over the last one. */
+const versionCode = Number(process.env.FLARE_VERSION_CODE) || 1;
+
 const config: ExpoConfig = {
   name: "Flare",
   slug: "flare",
@@ -20,7 +23,7 @@ const config: ExpoConfig = {
   userInterfaceStyle: "automatic",
   android: {
     package: "st.cubityfir.flare",
-    versionCode: 1,
+    versionCode,
     adaptiveIcon: {
       backgroundColor: "#1a052a",
       foregroundImage: "./assets/android-icon-foreground.png",
@@ -31,6 +34,7 @@ const config: ExpoConfig = {
     ...(googleServicesFile && { googleServicesFile }),
   },
   plugins: [
+    "./plugins/with-release-signing",
     "expo-router",
     "expo-web-browser",
     [
