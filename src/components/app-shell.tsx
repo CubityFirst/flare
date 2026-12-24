@@ -50,6 +50,7 @@ import {
 } from "@/components/ui/sidebar";
 import { useMe } from "@/hooks/use-me";
 import { usePushActive } from "@/hooks/use-push-active";
+import { api } from "@/lib/api";
 import { unreadCountQuery } from "@/lib/feed-cache";
 import { initials } from "@/lib/format";
 import { signOut } from "@/lib/session";
