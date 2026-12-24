@@ -107,7 +107,8 @@ self.addEventListener("notificationclick", (event) => {
   event.waitUntil(openApp(itemPath));
 });
 
-// Browsers occasionally rotate subscriptions. Re-register the new one with the same name.
+// Browsers occasionally rotate subscriptions. Naming the old one lets the server keep the device's
+// name and paused state; the name sent here is only for when it no longer knows that device.
 self.addEventListener("pushsubscriptionchange", (event) => {
   event.waitUntil(
     (async () => {
@@ -119,7 +120,7 @@ self.addEventListener("pushsubscriptionchange", (event) => {
         method: "POST",
         headers: { "content-type": "application/json", "x-flare": "1" },
         credentials: "same-origin",
-        body: JSON.stringify({ name: "Renewed subscription", subscription: sub.toJSON() }),
+        body: JSON.stringify({ name: "Renewed subscription", replaces: old ? old.endpoint : undefined, subscription: sub.toJSON() }),
       });
     })(),
   );

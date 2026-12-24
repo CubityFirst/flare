@@ -422,6 +422,7 @@ const PUSH_HOSTS = [
 const webPushDeviceSchema = z.object({
   name: z.string().trim().min(1).max(80),
   enable: z.boolean().optional(),
+  replaces: z.string().max(4096).optional(),
   subscription: z.object({
     endpoint: z
       .string()
@@ -439,6 +440,7 @@ const webPushDeviceSchema = z.object({
 const fcmDeviceSchema = z.object({
   name: z.string().trim().min(1).max(80),
   enable: z.boolean().optional(),
+  replaces: z.string().max(4096).optional(),
   fcm: z.object({ token: z.string().regex(/^[A-Za-z0-9_:\-]{100,4096}$/, "Invalid FCM token") }),
 });
 
@@ -490,6 +492,12 @@ api.post("/devices", async (c) => {
   // Signing in as someone else on the same browser or phone takes over the endpoint and resets both.
   const keep = "devices.user_id = excluded.user_id AND NOT ?";
   const enable = Number(input.enable ?? false);
+  // Push services sometimes swap a device's endpoint. It's still the same device, so move it over.
+  if (input.replaces) {
+    await c.env.DB.prepare("UPDATE OR IGNORE devices SET endpoint = ? WHERE endpoint = ? AND user_id = ? AND kind = ?")
+      .bind(endpoint, input.replaces, user.id, kind)
+      .run();
+  }
   await c.env.DB.prepare(
     `INSERT INTO devices (id, user_id, name, kind, endpoint, p256dh, auth, user_agent, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
