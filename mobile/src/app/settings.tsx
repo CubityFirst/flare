@@ -1,18 +1,19 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEventListener } from "expo";
 import Constants from "expo-constants";
-import { useState } from "react";
-import { Alert, ScrollView, Switch, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { ScrollView, StyleSheet, Switch, Text, View } from "react-native";
 import type { SendMessageResponse } from "../../../shared/types";
-import FlarePush from "../../modules/flare-push";
+import FlarePush, { type PushStatus } from "../../modules/flare-push";
 import { Button, Row, Section } from "../components/ui";
-import { useMe, usePushRegistration, usePushStatus } from "../lib/queries";
+import { confirm } from "../lib/dialogs";
+import { useMe, usePushRegistration, usePushStatus, useResumeDevice, useThisDevice } from "../lib/queries";
 import { requestNotificationPermission } from "../lib/push";
 import { useApi, useSession } from "../lib/session";
 import { useColors } from "../lib/theme";
 
 export default function Settings() {
   const c = useColors();
-  const api = useApi();
   const qc = useQueryClient();
   const { signOut, baseUrl } = useSession();
   const me = useMe();
@@ -21,32 +22,19 @@ export default function Settings() {
   const s = status.data;
   const [previewing, setPreviewing] = useState(false);
 
-  const sendTest = useMutation({
-    mutationFn: (priority: 0 | 2) =>
-      api.post<SendMessageResponse>("/api/messages", {
-        to: "me",
-        priority,
-        title: priority === 2 ? "Urgent test" : "Test notification",
-        message:
-          priority === 2
-            ? "This is what an urgent alert sounds like. Acknowledge it to stop the repeats."
-            : "Notifications from Flare are working on this phone.",
-        ...(priority === 2 && { retry: 60, expire: 300 }),
-      }),
-    onSuccess: (r) => {
-      if (r.recipients === 0) Alert.alert("Not sent", "Flare couldn't find you as a recipient.");
-      else if (r.warning) Alert.alert("Won't repeat", r.warning);
-    },
-    onError: (e) => Alert.alert("Couldn't send", e.message),
-  });
-
   const reg = registration.data;
+  const device = useThisDevice(reg?.state === "registered" ? reg.device : undefined);
+  const resume = useResumeDevice();
+  const on = Boolean(device?.enabled);
+
   const pushRow = (() => {
     if (registration.isPending) return { value: "Checking…", tone: "muted" as const, detail: undefined };
     if (!reg) return { value: "Unknown", tone: "muted" as const, detail: registration.error?.message };
     switch (reg.state) {
       case "registered":
-        return { value: "On", tone: "ok" as const, detail: `Registered as "${reg.device.name}"` };
+        if (!device) return { value: "Off", tone: "warn" as const, detail: "This phone was removed from your devices, so it gets no alerts." };
+        if (!device.enabled) return { value: "Paused", tone: "warn" as const, detail: `"${device.name}" is paused, so it gets no alerts.` };
+        return { value: "On", tone: "ok" as const, detail: `Registered as "${device.name}"` };
       case "no-firebase":
         return {
           value: "Unavailable",
@@ -60,6 +48,13 @@ export default function Settings() {
 
   const refreshStatus = () => void qc.invalidateQueries({ queryKey: ["push-status"] });
 
+  async function allowNotifications() {
+    const granted = await requestNotificationPermission();
+    // Android only asks so many times, and doesn't ask at all if they were turned off in its settings.
+    if (!granted || !FlarePush.getStatus().notificationsEnabled) FlarePush.openSettings("notifications");
+    refreshStatus();
+  }
+
   return (
     <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
       <Section title="Account">
@@ -68,10 +63,7 @@ export default function Settings() {
           label="Sign out"
           last
           onPress={() =>
-            Alert.alert("Sign out?", "This phone stops getting your alerts until you sign in again.", [
-              { text: "Cancel", style: "cancel" },
-              { text: "Sign out", style: "destructive", onPress: () => void signOut() },
-            ])
+            confirm("Sign out?", "This phone stops getting your alerts until you sign in again.", "Sign out", () => void signOut())
           }
         />
       </Section>
@@ -81,18 +73,22 @@ export default function Settings() {
         footer="Manage your apps, API keys and groups in Flare on the web."
       >
         <Row label="Push notifications" value={pushRow.value} tone={pushRow.tone} detail={pushRow.detail} />
+        {reg?.state === "registered" && !on ? (
+          <View style={{ padding: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border }}>
+            <Button
+              title={device ? "Resume" : "Turn back on"}
+              loading={resume.isPending}
+              onPress={() => resume.mutate(device?.name)}
+            />
+          </View>
+        ) : null}
         {s && !s.notificationsEnabled ? (
           <Row
             label="Allow notifications"
             detail="Android is blocking Flare's notifications."
             tone="danger"
             value="Off"
-            onPress={async () => {
-              const granted = await requestNotificationPermission();
-              if (!granted) FlarePush.openSettings("notifications");
-              refreshStatus();
-              void qc.invalidateQueries({ queryKey: ["registration"] });
-            }}
+            onPress={() => void allowNotifications()}
           />
         ) : null}
         <Row label="Notification settings" detail="Sounds and pop-ups per priority" onPress={() => FlarePush.openSettings("notifications")} last />
@@ -107,6 +103,7 @@ export default function Settings() {
           detail="Turns the alarm volume up while an urgent alert plays, then puts it back"
           right={
             <Switch
+              accessibilityLabel="Play at full volume"
               value={s?.overrideVolume ?? true}
               onValueChange={(v) => {
                 FlarePush.setOverrideVolume(v);
@@ -148,22 +145,7 @@ export default function Settings() {
         />
       </Section>
 
-      <Section title="Test" footer="Sends a real message through Flare to all your devices.">
-        <View style={{ padding: 16, gap: 12 }}>
-          <Button
-            title="Send a test notification"
-            variant="secondary"
-            loading={sendTest.isPending && sendTest.variables === 0}
-            onPress={() => sendTest.mutate(0)}
-          />
-          <Button
-            title="Send an urgent test"
-            variant="secondary"
-            loading={sendTest.isPending && sendTest.variables === 2}
-            onPress={() => sendTest.mutate(2)}
-          />
-        </View>
-      </Section>
+      <TestSection status={s} off={reg?.state !== "registered" || !on} onAllow={() => void allowNotifications()} />
 
       {__DEV__ ? (
         <Section title="Debug" footer="Shows a notification on this phone only, through the same code a push uses.">
@@ -200,5 +182,97 @@ export default function Settings() {
         Flare {Constants.expoConfig?.version} · {baseUrl.replace(/^https?:\/\//, "")}
       </Text>
     </ScrollView>
+  );
+}
+
+/** How long a push may take before the test says it hasn't arrived. */
+const ARRIVAL_MS = 20_000;
+
+/** The test buttons, and what became of the last test: sent, arrived here, or what's in its way. */
+function TestSection({ status, off, onAllow }: { status: PushStatus | undefined; off: boolean; onAllow: () => void }) {
+  const c = useColors();
+  const api = useApi();
+  const qc = useQueryClient();
+  const [late, setLate] = useState(false);
+  // A push can beat the answer to the request that sent it, so remember every arrival.
+  const [arrived, setArrived] = useState<string[]>([]);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  useEventListener(FlarePush, "onMessage", ({ payload }) => {
+    const { messageId } = JSON.parse(payload) as { messageId?: string };
+    if (messageId) setArrived((ids) => [...ids.slice(-20), messageId]);
+  });
+
+  const send = useMutation({
+    mutationFn: (priority: 0 | 2) =>
+      api.post<SendMessageResponse>("/api/messages", {
+        to: "me",
+        priority,
+        title: priority === 2 ? "Urgent test" : "Test message",
+        message:
+          priority === 2
+            ? "This is a test of an urgent alert. Acknowledge it to stop the repeats."
+            : "This is a test message you sent from Settings.",
+        ...(priority === 2 && { retry: 60, expire: 300 }),
+      }),
+    onMutate: () => {
+      // It decides what the result says, so make sure it's current.
+      void qc.invalidateQueries({ queryKey: ["push-status"] });
+      setLate(false);
+      clearTimeout(timer.current);
+    },
+    onSuccess: () => {
+      timer.current = setTimeout(() => setLate(true), ARRIVAL_MS);
+    },
+  });
+
+  const blocked =
+    status && !status.notificationsEnabled
+      ? "Android is blocking Flare's notifications on this phone, so you won't see or hear it."
+      : status && !(send.variables === 2 ? status.urgentChannelEnabled : status.messagesChannelEnabled)
+        ? `"${send.variables === 2 ? "Urgent alerts" : "Messages"}" is turned off in Android's notification settings for Flare, so you won't see it.`
+        : null;
+  const result = ((): { text: string; tone: "ok" | "warn" | "danger" | "muted" } | null => {
+    if (send.error) return { text: `Couldn't send: ${send.error.message}`, tone: "danger" };
+    if (!send.data) return null;
+    if (send.data.recipients === 0) return { text: "Not sent: Flare couldn't find you as a recipient.", tone: "danger" };
+    if (blocked) return { text: `Sent, but ${blocked}`, tone: "warn" };
+    if (arrived.includes(send.data.id)) return { text: "Sent, and it arrived on this phone.", tone: "ok" };
+    if (off) return { text: "Sent, but push notifications are off for this phone. It's in your feed.", tone: "warn" };
+    if (late) return { text: "Sent, but it hasn't arrived on this phone yet. Check its connection. It's in your feed.", tone: "warn" };
+    return { text: "Sent. Waiting for it to arrive on this phone…", tone: "muted" };
+  })();
+
+  return (
+    <Section title="Test" footer="Sends a real message through Flare to all your devices.">
+      <View style={{ padding: 16, gap: 12 }}>
+        <Button
+          title="Send a test message"
+          variant="secondary"
+          disabled={send.isPending}
+          loading={send.isPending && send.variables === 0}
+          onPress={() => send.mutate(0)}
+        />
+        <Button
+          title="Send an urgent test"
+          variant="secondary"
+          disabled={send.isPending}
+          loading={send.isPending && send.variables === 2}
+          onPress={() => send.mutate(2)}
+        />
+        {result ? (
+          <Text accessibilityLiveRegion="polite" style={{ color: c[result.tone], fontSize: 14, lineHeight: 20 }}>
+            {result.text}
+            {send.data?.warning ? ` ${send.data.warning}` : ""}
+          </Text>
+        ) : null}
+        {send.data && blocked ? (
+          <Button
+            title={status?.notificationsEnabled ? "Open notification settings" : "Allow notifications"}
+            onPress={status?.notificationsEnabled ? () => FlarePush.openSettings("notifications") : onAllow}
+          />
+        ) : null}
+      </View>
+    </Section>
   );
 }

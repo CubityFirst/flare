@@ -1,6 +1,6 @@
 import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
 import { type ReactNode, useRef } from "react";
-import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { StyleSheet, Text, useWindowDimensions } from "react-native";
 import Swipeable, { type SwipeableMethods, SwipeDirection } from "react-native-gesture-handler/ReanimatedSwipeable";
 import Animated, { interpolate, type SharedValue, useAnimatedStyle } from "react-native-reanimated";
 import { useColors } from "../lib/theme";
@@ -17,7 +17,8 @@ export interface SwipeAction {
   removes?: boolean;
 }
 
-const STRIP = 96;
+/** Wide enough for the icon and "Unread". */
+const STRIP = 132;
 
 /** Strip colours that keep white text readable in light and dark mode. */
 export const ARCHIVE_GREY = "#5b5763";
@@ -85,18 +86,24 @@ function ActionStrip({
     opacity: interpolate(progress.value, [0, armedAt * 0.5, armedAt], [0, 0.6, 1], "clamp"),
     transform: [{ scale: interpolate(progress.value, [0, armedAt], [0.7, 1], "clamp") }],
   }));
+  // Both strips lie under the row, the right one on top. Hide the one not being uncovered, or a
+  // full-width right strip covers the left one and a swipe right shows only its bare colour.
+  const stripStyle = useAnimatedStyle(() => ({ opacity: progress.value > 0 ? 1 : 0 }));
   return (
-    <View
+    <Animated.View
       style={[
         styles.strip,
         { width, backgroundColor: action.color, justifyContent: side === "left" ? "flex-start" : "flex-end" },
+        stripStyle,
       ]}
     >
       <Animated.View style={[styles.label, iconStyle]}>
         <MaterialCommunityIcons name={action.icon} size={22} color="#fff" />
-        <Text style={styles.text}>{action.label}</Text>
+        <Text style={styles.text} maxFontSizeMultiplier={1.3} numberOfLines={1}>
+          {action.label}
+        </Text>
       </Animated.View>
-    </View>
+    </Animated.View>
   );
 }
 

@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Keeps an urgent alert repeating on the phone when the server's repeats stop arriving
@@ -31,6 +32,11 @@ object LocalRepeat {
   /** How long past the server's schedule to wait before assuming its repeat isn't coming. */
   private const val GRACE_MS = 20_000L
 
+  /** Alerts closed on this phone. A check already under way when that happened must not ring. */
+  private val closed = ConcurrentHashMap.newKeySet<String>()
+
+  fun isClosed(receipt: String) = receipt in closed
+
   /** One alarm per alert: the data URI makes the PendingIntent unique to the receipt. */
   private fun intent(context: Context, receipt: String) =
     Intent(context, LocalRepeatReceiver::class.java)
@@ -39,6 +45,7 @@ object LocalRepeat {
 
   fun schedule(context: Context, p: FlareNotifier.Payload, raw: String) {
     val receipt = p.receipt ?: return
+    closed.remove(receipt)
     val retry = p.retry ?: return
     val expireAt = p.expireAt ?: return
     if (p.deliveryId == null) return
@@ -71,6 +78,7 @@ object LocalRepeat {
   }
 
   fun cancel(context: Context, receipt: String) {
+    closed.add(receipt)
     val pi = PendingIntent.getBroadcast(
       context,
       0,
@@ -94,7 +102,6 @@ class LocalRepeatReceiver : BroadcastReceiver() {
     val receipt = p.receipt ?: return
     val deliveryId = p.deliveryId ?: return
 
-    // Alarm broadcasts may run for up to a minute, enough to check in and play the sound.
     val pending = goAsync()
     Thread {
       try {
@@ -114,6 +121,8 @@ class LocalRepeatReceiver : BroadcastReceiver() {
           FlarePushModule.emitMessage(JSONObject().put("type", "closed").put("receipt", receipt).toString())
           return@Thread
         }
+        // Acknowledged here while we were asking.
+        if (LocalRepeat.isClosed(receipt)) return@Thread
 
         val next = JSONObject(raw)
           .put("attempt", p.attempt + 1)
@@ -121,7 +130,7 @@ class LocalRepeatReceiver : BroadcastReceiver() {
           .put("local", true)
           .put("offline", status == -1)
         // Shows the notification, plays the sound and schedules the next local repeat.
-        FlareNotifier.handle(context, next.toString(), waitForSound = true)
+        FlareNotifier.handle(context, next.toString(), background = true)
       } catch (e: Exception) {
         Log.w("FlareLocalRepeat", "Local repeat failed", e)
       } finally {

@@ -80,7 +80,8 @@ object Api {
     if (!store.signedIn) return -1
     val name = store.deviceName ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim()
     val body = JSONObject().put("name", name.take(80)).put("fcm", JSONObject().put("token", token))
-    return post(context, "/api/devices", body)
+    store.registeredToken?.let { if (it != token) body.put("replaces", it) }
+    return post(context, "/api/devices", body).also { if (it in 200..299) store.registeredToken = token }
   }
 
   /** Downloads a file from Flare (a custom sound) to `dest`. */
@@ -92,9 +93,14 @@ object Api {
     } ?: return false
     return try {
       if (conn.responseCode != 200) return false
-      val tmp = File(dest.parentFile, dest.name + ".part")
-      conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-      tmp.renameTo(dest)
+      // Its own temporary file, in case two alerts fetch the same sound at once.
+      val tmp = File.createTempFile(dest.name, ".part", dest.parentFile)
+      try {
+        conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+        tmp.renameTo(dest)
+      } finally {
+        tmp.delete()
+      }
     } catch (e: Exception) {
       Log.w(TAG, "Download $path failed", e)
       false
