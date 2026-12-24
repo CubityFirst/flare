@@ -76,3 +76,22 @@ describe.each([
     expect((await call<Device[]>("alice", "GET", "/devices")).body).toEqual([]);
   });
 });
+
+describe("when the push service swaps a device's endpoint", () => {
+  const renewed = { subscription: { ...web.subscription, endpoint: "https://fcm.googleapis.com/fcm/send/new" } };
+  const replaces = web.subscription.endpoint;
+
+  it("keeps the same device, with its name and paused state", async () => {
+    const first = await register("alice", { name: "Old", ...web });
+    await call("alice", "PATCH", `/devices/${first.id}`, { name: "Kitchen", enabled: false });
+    const again = await register("alice", { name: "Renewed subscription", replaces, ...renewed });
+    expect(again).toMatchObject({ id: first.id, name: "Kitchen", enabled: false, endpoint: renewed.subscription.endpoint });
+    expect((await call<Device[]>("alice", "GET", "/devices")).body).toHaveLength(1);
+  });
+
+  it("can't take over someone else's device", async () => {
+    const alices = await register("alice", { name: "Alice's", ...web });
+    expect((await register("bob", { name: "Bob's", replaces, ...renewed })).id).not.toBe(alices.id);
+    expect((await call<Device[]>("alice", "GET", "/devices")).body).toMatchObject([{ id: alices.id, endpoint: replaces }]);
+  });
+});
