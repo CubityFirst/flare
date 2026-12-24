@@ -81,7 +81,7 @@ export const api = {
   send: (body: SendMessageRequest) => post<SendMessageResponse>("/api/messages", body),
 
   devices: () => get<Device[]>("/api/devices"),
-  registerDevice: (body: { name: string; subscription: PushSubscriptionJSON }) => post<Device>("/api/devices", body),
+  registerDevice: (body: { name: string; enable?: boolean; subscription: PushSubscriptionJSON }) => post<Device>("/api/devices", body),
   updateDevice: (id: string, body: { name?: string; enabled?: boolean }) => patch<Device>(`/api/devices/${id}`, body),
   deleteDevice: (id: string) => del(`/api/devices/${id}`),
 
