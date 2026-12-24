@@ -15,8 +15,8 @@ import {
   Users,
 } from "lucide-react";
 import { useTheme } from "next-themes";
-import { useEffect } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { useEffect, useLayoutEffect } from "react";
+import { NavLink, Outlet, useLocation, useNavigate, useNavigationType } from "react-router";
 import { toast } from "sonner";
 import type { PushPayload } from "@shared/types";
 import { FlareMark } from "@/components/brand";
@@ -74,6 +74,24 @@ function useUnreadCount() {
   return q.data?.unread ?? 0;
 }
 
+/** Group invitations waiting for an answer. Shares its query with the Groups page, which lists them. */
+function useInviteCount() {
+  const q = useQuery({ queryKey: ["invites"], queryFn: api.myInvites, refetchInterval: 5 * 60_000 });
+  return q.data?.length ?? 0;
+}
+
+/**
+ * Opens each page at the top. Back and forward are left to the browser, which returns to where
+ * the page was scrolled, and changes to the query string alone don't move it.
+ */
+function useScrollToTop() {
+  const { pathname } = useLocation();
+  const type = useNavigationType();
+  useLayoutEffect(() => {
+    if (type !== "POP") window.scrollTo(0, 0);
+  }, [pathname]); // not `type`: only a new path is a new page
+}
+
 /** Listens for messages from the service worker: new pushes, navigation requests and refreshes. */
 function useServiceWorkerEvents() {
   const qc = useQueryClient();
@@ -101,13 +119,14 @@ function useServiceWorkerEvents() {
   }, [qc, navigate]);
 }
 
-function NavItems({ items, unread }: { items: typeof MAIN_NAV; unread?: number }) {
+function NavItems({ items, badges }: { items: typeof MAIN_NAV; badges?: Record<string, number> }) {
   const location = useLocation();
   const { setOpenMobile } = useSidebar();
   return (
     <SidebarMenu>
       {items.map((item) => {
         const active = item.end ? location.pathname === item.to : location.pathname.startsWith(item.to);
+        const count = badges?.[item.to] ?? 0;
         return (
           <SidebarMenuItem key={item.to}>
             <SidebarMenuButton asChild isActive={active} tooltip={item.label}>
@@ -116,7 +135,7 @@ function NavItems({ items, unread }: { items: typeof MAIN_NAV; unread?: number }
                 <span>{item.label}</span>
               </NavLink>
             </SidebarMenuButton>
-            {item.to === "/" && unread ? <SidebarMenuBadge>{unread > 99 ? "99+" : unread}</SidebarMenuBadge> : null}
+            {count > 0 && <SidebarMenuBadge>{count > 99 ? "99+" : count}</SidebarMenuBadge>}
           </SidebarMenuItem>
         );
       })}
@@ -172,6 +191,7 @@ function UserMenu() {
 function AppSidebar() {
   const { user } = useMe();
   const unread = useUnreadCount();
+  const invites = useInviteCount();
   return (
     <Sidebar collapsible="icon">
       <SidebarHeader>
@@ -189,13 +209,13 @@ function AppSidebar() {
       <SidebarContent>
         <SidebarGroup>
           <SidebarGroupContent>
-            <NavItems items={MAIN_NAV} unread={unread} />
+            <NavItems items={MAIN_NAV} badges={{ "/": unread }} />
           </SidebarGroupContent>
         </SidebarGroup>
         <SidebarGroup>
           <SidebarGroupLabel>Manage</SidebarGroupLabel>
           <SidebarGroupContent>
-            <NavItems items={MANAGE_NAV} />
+            <NavItems items={MANAGE_NAV} badges={{ "/groups": invites }} />
           </SidebarGroupContent>
         </SidebarGroup>
         {user.role === "admin" && (
@@ -223,6 +243,7 @@ function MobileTabBar() {
   const location = useLocation();
   const { setOpenMobile } = useSidebar();
   const unread = useUnreadCount();
+  const invites = useInviteCount();
   const tab = "flex flex-1 flex-col items-center gap-0.5 py-2 text-[11px] font-medium text-muted-foreground";
   // Pages reached through the sheet have no tab of their own, so "More" stands in for them.
   const inMore = [...MANAGE_NAV.map((item) => item.to), "/admin"].some((to) => location.pathname.startsWith(to));
@@ -245,7 +266,12 @@ function MobileTabBar() {
         </NavLink>
       ))}
       <button type="button" className={cn(tab, inMore && "text-primary")} onClick={() => setOpenMobile(true)}>
-        <Menu className="size-5" />
+        <span className="relative">
+          <Menu className="size-5" />
+          {invites > 0 && (
+            <Badge className="absolute -top-2 -right-3 h-4 min-w-4 px-1 text-[10px]">{invites > 99 ? "99+" : invites}</Badge>
+          )}
+        </span>
         More
       </button>
     </nav>
@@ -254,6 +280,7 @@ function MobileTabBar() {
 
 export function AppShell() {
   useServiceWorkerEvents();
+  useScrollToTop();
   return (
     <SidebarProvider>
       <AppSidebar />
