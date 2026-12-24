@@ -1,9 +1,10 @@
-import { type InfiniteData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type InfiniteData, type QueryKey, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEventListener } from "expo";
 import { useEffect } from "react";
 import { AppState } from "react-native";
 import type { FeedItem, FeedPage, Me } from "../../../shared/types";
 import FlarePush from "../../modules/flare-push";
+import { useSnackbar } from "../components/snackbar";
 import { defaultDeviceName, registerDevice, requestNotificationPermission } from "./push";
 import { useApi } from "./session";
 
@@ -75,9 +76,51 @@ function patchItem(
   qc.setQueryData<FeedItem>(["feed", "item", id], (i) => (i ? detail(i) : i));
 }
 
+/** Puts an item back where it belongs in a newest-first list. */
+function insertItem(pages: FeedPage[], item: FeedItem): FeedPage[] {
+  if (pages.some((p) => p.items.some((i) => i.id === item.id))) return pages;
+  const older = (i: FeedItem) => i.createdAt < item.createdAt || (i.createdAt === item.createdAt && i.id < item.id);
+  const found = pages.findIndex((p) => p.items.some(older));
+  const page = found === -1 ? pages.length - 1 : found;
+  return pages.map((p, n) => {
+    if (n !== page) return p;
+    const at = p.items.findIndex(older);
+    const split = at === -1 ? p.items.length : at;
+    return { ...p, items: [...p.items.slice(0, split), item, ...p.items.slice(split)] };
+  });
+}
+
+/**
+ * Takes an item out of the lists straight away. Returns a function that puts everything back,
+ * for when the server refuses or can't be reached.
+ */
+function dropItem(qc: ReturnType<typeof useQueryClient>, id: string, detail: (i: FeedItem) => FeedItem = (i) => i) {
+  const removed: [QueryKey, FeedItem][] = [];
+  for (const key of [FEED, ARCHIVE]) {
+    const item = qc
+      .getQueryData<InfiniteData<FeedPage>>(key)
+      ?.pages.flatMap((p) => p.items)
+      .find((i) => i.id === id);
+    if (item) removed.push([key, item]);
+  }
+  const before = qc.getQueryData<FeedItem>(["feed", "item", id]);
+  patchItem(qc, id, () => null, detail);
+  return () => {
+    for (const [key, item] of removed) {
+      qc.setQueryData<InfiniteData<FeedPage>>(key, (data) => data && { ...data, pages: insertItem(data.pages, item) });
+    }
+    if (before) qc.setQueryData<FeedItem>(["feed", "item", id], before);
+  };
+}
+
+/**
+ * Everything that changes messages. The outcome is reported from here, not from the screens: a
+ * screen that closes itself straight away (the message view does) would never hear about it.
+ */
 export function useFeedActions() {
   const api = useApi();
   const qc = useQueryClient();
+  const snack = useSnackbar();
   const refresh = () => qc.invalidateQueries({ queryKey: ["feed"] });
 
   const markRead = useMutation({
@@ -88,34 +131,56 @@ export function useFeedActions() {
     mutationFn: (id: string) => api.post(`/api/feed/${encodeURIComponent(id)}/unread`),
     onMutate: (id) => patchItem(qc, id, (i) => ({ ...i, readAt: null })),
   });
+  const restoreOptions = {
+    scope: { id: "feed-archive" },
+    mutationFn: (id: string) => api.post(`/api/feed/${encodeURIComponent(id)}/restore`),
+    onMutate: (id: string) => dropItem(qc, id, (i) => ({ ...i, archivedAt: null })),
+    onError: (e: Error, _id: string, putBack?: () => void) => {
+      putBack?.();
+      snack(`Couldn't restore: ${e.message}`);
+    },
+    onSettled: refresh,
+  };
+  const undoArchive = useMutation(restoreOptions);
+  const restore = useMutation({ ...restoreOptions, onSuccess: () => snack("Moved back to the feed") });
   // Archive and restore share a scope, so an Undo waits for the archive it reverses.
   const archive = useMutation({
     scope: { id: "feed-archive" },
     mutationFn: (id: string) => api.post(`/api/feed/${encodeURIComponent(id)}/archive`),
-    onMutate: (id) =>
-      patchItem(qc, id, () => null, (i) => ({ ...i, archivedAt: Date.now(), readAt: i.readAt ?? Date.now() })),
-    onSettled: refresh,
-  });
-  const restore = useMutation({
-    scope: { id: "feed-archive" },
-    mutationFn: (id: string) => api.post(`/api/feed/${encodeURIComponent(id)}/restore`),
-    onMutate: (id) => patchItem(qc, id, () => null, (i) => ({ ...i, archivedAt: null })),
+    onMutate: (id: string) => dropItem(qc, id, (i) => ({ ...i, archivedAt: Date.now() })),
+    onSuccess: (_d, id) => snack("Archived", { label: "Undo", onPress: () => undoArchive.mutate(id) }),
+    onError: (e, _id, putBack) => {
+      putBack?.();
+      snack(`Couldn't archive: ${e.message}`);
+    },
     onSettled: refresh,
   });
   const deleteForever = useMutation({
     mutationFn: (id: string) => api.del(`/api/feed/archive/${encodeURIComponent(id)}`),
-    onMutate: (id) => patchItem(qc, id, () => null),
+    onMutate: (id: string) => dropItem(qc, id),
+    onError: (e, _id, putBack) => {
+      putBack?.();
+      snack(`Couldn't delete: ${e.message}`);
+    },
     onSettled: refresh,
   });
   const emptyArchive = useMutation({
     mutationFn: () => api.del("/api/feed/archive"),
-    onMutate: () =>
+    onSuccess: () => {
       qc.setQueryData<InfiniteData<FeedPage>>(ARCHIVE, (data) =>
         data && { ...data, pages: data.pages.map((p) => ({ ...p, items: [], archived: 0, nextCursor: null })) },
-      ),
+      );
+      snack("Archive emptied");
+    },
+    onError: (e) => snack(`Couldn't empty the archive: ${e.message}`),
     onSettled: refresh,
   });
-  const archiveRead = useMutation({ mutationFn: () => api.post("/api/feed/archive-read"), onSettled: refresh });
+  const archiveRead = useMutation({
+    mutationFn: () => api.post("/api/feed/archive-read"),
+    onSuccess: () => snack("Read messages archived"),
+    onError: (e) => snack(`Couldn't archive: ${e.message}`),
+    onSettled: refresh,
+  });
   const readAll = useMutation({ mutationFn: () => api.post("/api/feed/read-all"), onSettled: refresh });
   const acknowledge = useMutation({
     mutationFn: (receipt: string) => api.post(`/api/receipts/${encodeURIComponent(receipt)}/ack`),

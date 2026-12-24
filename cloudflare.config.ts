@@ -20,10 +20,61 @@ import * as entrypoint from "./worker/index.ts" with { type: "cf-worker" };
  *                       Android app. Without it, only browsers get pushes. Set it with
  *                       `npx cf workers secrets update FCM_SERVICE_ACCOUNT --worker flare`.
  */
+
+// ============================================================================================
+// DEPLOYMENT SETTINGS. Everything specific to one deployment of Flare is in this block. To run
+// your own copy, change these values (see "Deploy your own" in the README); nothing below the
+// block needs editing.
+// ============================================================================================
+const DEPLOYMENT = {
+	/** Public hostname. Must be in a zone on your Cloudflare account; APP_URL is https://<domain>. */
+	domain: "flare.cubityfir.st",
+
+	/**
+	 * Production D1 database ID (`npx cf d1 create --name flare` prints one). This one was
+	 * provisioned by the first `cf deploy` on 2026-11-18. Keep the `db:migrate:remote` script
+	 * in package.json in step with it.
+	 */
+	d1Id: "8eb55f66-c864-40ec-ab65-eff42e749d2d",
+
+	/** OIDC provider (authorization code + PKCE), configured from its discovery document. */
+	oidcIssuer: "https://auth.cubityfir.st",
+	oidcClientId: "oidc_b411d778a004b3f1bb4a5989",
+	/** `roles` asks for the roles claim, which decides who is an admin. */
+	oidcScopes: "openid profile email roles",
+
+	/**
+	 * Optional: a Worker in the same account that *is* the OIDC provider. Server-side OIDC
+	 * requests (discovery, JWKS, token) then go through a service binding to it instead of the
+	 * public URL. Set to null for any other provider.
+	 */
+	oidcWorker: "cubityfirst-auth" as string | null,
+
+	/**
+	 * Admin rights come from the provider's `roles` claim ("admin"). Other users wait for an
+	 * admin's approval, unless their ID token has this claim containing this value (e.g.
+	 * "roles" / "user" approves everyone the provider knows). Empty strings turn this off.
+	 */
+	oidcAccessClaim: "",
+	oidcAccessValue: "",
+
+	/** Contact for Web Push services, a mailto: or https: URL. */
+	vapidSubject: "mailto:admin@cubityfir.st",
+
+	/**
+	 * The Android app, for the App Link that hands a finished sign-in back to it
+	 * (/.well-known/assetlinks.json). The package name is `android.package` in
+	 * mobile/app.config.ts. The fingerprints are SHA-256 of the certificates that sign the
+	 * builds people install: `keytool -list -v -keystore <your upload key>`, or
+	 * `keytool -printcert -jarfile flare.apk`. Leave the list empty if you don't ship the app.
+	 */
+	androidPackage: "st.cubityfir.flare",
+	androidCertSha256: ["57:11:79:48:FE:5F:3C:B3:EC:94:EF:55:A3:D9:BE:22:DE:40:DE:47:86:93:0F:B5:72:39:9E:45:AD:2B:2C:23"],
+};
+// ============================================================================================
+
 /** Local-only D1 ID. Must match the `db:migrate:local` script in package.json. */
 const LOCAL_D1_ID = "00000000-0000-4000-8000-00000000f1a3";
-/** Production D1 database, provisioned by the first `cf deploy` on 2026-11-18. */
-const PROD_D1_ID = "8eb55f66-c864-40ec-ab65-eff42e749d2d";
 
 export default defineConfig(({ mode }) => {
 	const dev = mode === "development";
@@ -40,35 +91,30 @@ export default defineConfig(({ mode }) => {
 			// run in the Worker first; everything else falls back to index.html.
 			assets: {
 				notFoundHandling: "single-page-application",
-				runWorkerFirst: ["/api/*", "/auth/*", "/1/*"],
+				runWorkerFirst: ["/api/*", "/auth/*", "/1/*", "/.well-known/assetlinks.json"],
 			},
-			domains: ["flare.cubityfir.st"],
+			domains: [DEPLOYMENT.domain],
 
 			// Daily cleanup of old messages and expired sessions.
 			triggers: [triggers.scheduled({ schedule: "17 3 * * *" })],
 
 			env: {
-				APP_URL: bindings.text(dev ? "http://localhost:5173" : "https://flare.cubityfir.st"),
+				APP_URL: bindings.text(dev ? "http://localhost:5173" : `https://${DEPLOYMENT.domain}`),
 				APP_NAME: bindings.text("Flare"),
 
-				// Sign in with cubityfir.st (OIDC, authorization code + PKCE). Configured from the
-				// issuer's discovery document. The client is registered with
-				// scripts/oidc-client.mjs, which also lists the exact callback URLs.
-				OIDC_ISSUER: bindings.text("https://auth.cubityfir.st"),
-				OIDC_CLIENT_ID: bindings.text("oidc_b411d778a004b3f1bb4a5989"),
-				OIDC_SCOPES: bindings.text("openid profile email roles"),
+				// Sign-in (OIDC, authorization code + PKCE). The client's callback URL is
+				// <APP_URL>/auth/callback (see scripts/oidc-client.mjs for the full metadata).
+				OIDC_ISSUER: bindings.text(DEPLOYMENT.oidcIssuer),
+				OIDC_CLIENT_ID: bindings.text(DEPLOYMENT.oidcClientId),
+				OIDC_SCOPES: bindings.text(DEPLOYMENT.oidcScopes),
 				// Confidential client. Without it in .dev.vars, `cf dev` uses the dev sign-in instead.
 				OIDC_CLIENT_SECRET: bindings.secret(),
-				// The provider's Worker, in the same account and zone. Server-side OIDC requests
-				// (discovery, JWKS, token) go through this binding instead of the public URL.
-				// Not under `cf dev`, where that Worker isn't running: there they use the public URL.
-				...(dev ? {} : { OIDC: bindings.worker({ worker: "cubityfirst-auth" }) }),
+				// The provider's Worker, if it runs in this account (DEPLOYMENT.oidcWorker). Not under
+				// `cf dev`, where that Worker isn't running: there requests use the public URL.
+				...(dev || !DEPLOYMENT.oidcWorker ? {} : { OIDC: bindings.worker({ worker: DEPLOYMENT.oidcWorker }) }),
 
-				// Admin rights come from the provider's `roles` claim ("admin"). Other users wait for
-				// an admin's approval, unless their ID token has this claim containing this value
-				// (e.g. "roles" / "user" approves everyone the provider knows).
-				OIDC_ACCESS_CLAIM: bindings.text(""),
-				OIDC_ACCESS_VALUE: bindings.text(""),
+				OIDC_ACCESS_CLAIM: bindings.text(DEPLOYMENT.oidcAccessClaim),
+				OIDC_ACCESS_VALUE: bindings.text(DEPLOYMENT.oidcAccessValue),
 
 				// Local dev sign-in at /auth/dev-login, used when OIDC isn't configured. Only ever
 				// on under `cf dev`, and the Worker additionally refuses it on anything but localhost.
@@ -77,16 +123,23 @@ export default defineConfig(({ mode }) => {
 				SESSION_SECRET: bindings.secret(),
 				VAPID_PUBLIC_KEY: bindings.secret(),
 				VAPID_PRIVATE_KEY: bindings.secret(),
-				VAPID_SUBJECT: bindings.text("mailto:admin@cubityfir.st"),
+				VAPID_SUBJECT: bindings.text(DEPLOYMENT.vapidSubject),
+				ANDROID_PACKAGE: bindings.text(DEPLOYMENT.androidPackage),
+				ANDROID_CERT_SHA256: bindings.text(DEPLOYMENT.androidCertSha256.join(",")),
 				RETENTION_DAYS: bindings.text("30"),
 
-				// Production: the database provisioned on first deploy. Apply migrations with
-				// `npm run db:migrate:remote -- <this id>`.
+				// Production: DEPLOYMENT.d1Id. Apply migrations with `npm run db:migrate:remote`.
 				// Development: a fixed placeholder ID, because `cf d1 migrations apply --local`
 				// only accepts UUIDs (see the db:migrate:local script). Migrations live in ./migrations.
-				DB: bindings.d1({ name: "flare", id: dev ? LOCAL_D1_ID : PROD_D1_ID }),
+				DB: bindings.d1({ name: "flare", id: dev ? LOCAL_D1_ID : DEPLOYMENT.d1Id }),
 				SOUNDS: bindings.r2({ name: "flare-sounds" }),
 				URGENT: bindings.durableObject({ worker: "flare", exportName: "UrgentAlert" }),
+
+				// Abuse limits (worker/lib/limits.ts; keep the numbers in step with shared/limits.ts).
+				// Namespace IDs are account-wide, so these are numbers no other Worker should pick.
+				// Counted per Cloudflare location.
+				SEND_LIMIT: bindings.rateLimit({ namespace: "7311001", simple: { limit: 120, period: 60 } }),
+				TOKEN_LIMIT: bindings.rateLimit({ namespace: "7311002", simple: { limit: 10, period: 60 } }),
 			},
 			exports: {
 				// Repeats urgent alerts until acknowledged. See worker/durable/urgent.ts.

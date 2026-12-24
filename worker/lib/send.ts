@@ -5,6 +5,7 @@ import { type AppRow, fail, parse, type UserRow } from "./context";
 import { randomId } from "./encoding";
 import { urgentStub } from "../durable/urgent";
 import { buildPushContent, pushToTargets } from "./push";
+import { insertReceiptStatement, NOT_REPEATING_WARNING } from "./limits";
 
 const intLike = z.union([z.number(), z.string().trim().regex(/^-?\d+$/).transform(Number)]);
 const boolLike = z.union([z.boolean(), z.enum(["1", "0", "true", "false", ""]).transform((v) => v === "1" || v === "true")]);
@@ -64,20 +65,27 @@ function splitSpecs(to: SendInput["to"] | undefined, user: string | undefined): 
   return specs;
 }
 
-async function sharesGroup(env: Env, a: string, b: string) {
+/**
+ * Whether `sender` may send directly to `recipient`, judged by the groups they share:
+ * null when they share none, otherwise whether it should notify. A direct message only
+ * notifies if the recipient hasn't muted every group they share with the sender, so muting
+ * a group also quiets direct messages from people you only know through it.
+ */
+async function sharedGroupNotify(env: Env, sender: string, recipient: string): Promise<boolean | null> {
   const row = await env.DB.prepare(
-    `SELECT 1 FROM group_members x JOIN group_members y ON x.group_id = y.group_id
-     WHERE x.user_id = ? AND y.user_id = ? LIMIT 1`,
+    `SELECT MAX(y.muted = 0) AS notify FROM group_members x JOIN group_members y ON x.group_id = y.group_id
+     WHERE x.user_id = ? AND y.user_id = ?`,
   )
-    .bind(a, b)
-    .first();
-  return Boolean(row);
+    .bind(sender, recipient)
+    .first<{ notify: number | null }>();
+  return row?.notify == null ? null : Boolean(row.notify);
 }
 
 /**
  * Resolves recipient specs to users, enforcing who the sender may reach:
  * - "me": the sender (for API keys, the app owner)
- * - "user:<email>" / "<email>": admins can reach anyone; others only people they share a group with
+ * - "user:<email>" / "<email>": admins can reach anyone; others only people they share a group
+ *   with, and only notifying if the recipient hasn't muted all of those groups
  * - "group:<slug>" / "<slug>": the sender must be a member (admins can send to any group)
  */
 export async function resolveRecipients(env: Env, sender: UserRow, specs: string[]): Promise<RecipientMap> {
@@ -108,10 +116,10 @@ export async function resolveRecipients(env: Env, sender: UserRow, specs: string
       )
         .bind(value)
         .first<{ id: string }>();
-      const allowed =
-        target && (sender.role === "admin" || target.id === sender.id || (await sharesGroup(env, sender.id, target.id)));
-      if (!target || !allowed) fail(400, `Unknown or unauthorised recipient: ${spec}`);
-      add(target.id, null, true);
+      const notify =
+        target && (sender.role === "admin" || target.id === sender.id || (await sharedGroupNotify(env, sender.id, target.id)));
+      if (!target || notify == null) fail(400, `Unknown or unauthorised recipient: ${spec}`);
+      add(target.id, null, notify);
       continue;
     }
 
@@ -199,14 +207,25 @@ export async function sendMessage(
   }
 
   if (receiptId) {
+    // Over a cap on repeating alerts, the receipt gets retry_seconds = 0: the alert goes out once
+    // and can be acknowledged, but doesn't repeat. Decided inside this batch (see limits.ts).
+    // An alert that notifies nobody (everyone muted it) has nothing to repeat, so it never does
+    // and doesn't take up a place under the caps.
     stmts.push(
-      env.DB.prepare(
-        `INSERT INTO receipts (id, message_id, retry_seconds, expire_at, callback_url, created_at, last_sent_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(receiptId, messageId, retry, expireAt, input.callback ?? null, now, now),
+      insertReceiptStatement(env, {
+        id: receiptId,
+        messageId,
+        senderId: sender.id,
+        appId: app?.id ?? null,
+        retry: targets.length ? retry : 0,
+        expireAt,
+        callback: input.callback ?? null,
+        now,
+      }),
     );
   }
-  await env.DB.batch(stmts);
+  const results = await env.DB.batch<{ retry_seconds: number }>(stmts);
+  const repeats = Boolean(receiptId && (results.at(-1)?.results[0]?.retry_seconds ?? 0) > 0);
 
   if (priority > -2 && targets.length) {
     const content = buildPushContent({
@@ -223,16 +242,23 @@ export async function sendMessage(
     });
     ctx.waitUntil(
       pushToTargets(env, targets, content, {
-        ttl: isUrgent ? Math.min(retry * 2, 3600) : input.ttl,
+        // A repeating alert is re-sent soon anyway; one that won't repeat should wait for an
+        // offline phone until the alert expires.
+        ttl: isUrgent ? (repeats ? Math.min(retry * 2, 3600) : Math.ceil((expireAt - now) / 1000)) : input.ttl,
         topic: receiptId ?? undefined,
       }).catch((e) => console.error("push fan-out failed", e)),
     );
   }
 
-  if (receiptId) {
+  if (receiptId && repeats) {
     const stub = urgentStub(env, receiptId);
     await stub.start(receiptId, retry, expireAt);
   }
 
-  return { id: messageId, recipients: recipients.size, ...(receiptId ? { receipt: receiptId } : {}) };
+  return {
+    id: messageId,
+    recipients: recipients.size,
+    ...(receiptId ? { receipt: receiptId } : {}),
+    ...(receiptId && targets.length && !repeats ? { warning: NOT_REPEATING_WARNING } : {}),
+  };
 }

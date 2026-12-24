@@ -12,7 +12,8 @@ export function isPendingUrgent(item: FeedItem) {
 
 export function FeedRow({ item, onPress }: { item: FeedItem; onPress: () => void }) {
   const c = useColors();
-  const unread = item.readAt === null;
+  // The archive keeps whether a message was read, but doesn't point it out.
+  const unread = item.readAt === null && item.archivedAt === null;
   const pendingAck = isPendingUrgent(item);
   const source = [item.appName ?? item.senderName, item.groupName && `to ${item.groupName}`].filter(Boolean).join(" · ");
   return (

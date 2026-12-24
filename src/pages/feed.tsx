@@ -1,4 +1,4 @@
-import { type InfiniteData, type QueryClient, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { type InfiniteData, type QueryClient, type QueryKey, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
   BellRing,
@@ -11,6 +11,7 @@ import {
   MailOpen,
   MoreHorizontal,
   Siren,
+  TriangleAlert,
   Volume2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
@@ -19,6 +20,7 @@ import { toast } from "sonner";
 import type { FeedItem, FeedPage as FeedPageData } from "@shared/types";
 import { PageHeader } from "@/components/page";
 import { PriorityIcon, priorityAccent } from "@/components/priority";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -43,13 +45,39 @@ export function isActiveUrgent(item: FeedItem) {
   return Boolean(r && !r.acknowledged && !r.expired && !r.cancelled);
 }
 
-/** Takes an item out of every cached feed list straight away, so a swiped row doesn't flash back. */
+/** Puts an item back where it belongs in a newest-first list. */
+function insertItem(pages: FeedPageData[], item: FeedItem): FeedPageData[] {
+  if (pages.some((p) => p.items.some((i) => i.id === item.id))) return pages;
+  const older = (i: FeedItem) => i.createdAt < item.createdAt || (i.createdAt === item.createdAt && i.id < item.id);
+  const found = pages.findIndex((p) => p.items.some(older));
+  const page = found === -1 ? pages.length - 1 : found;
+  return pages.map((p, n) => {
+    if (n !== page) return p;
+    const at = p.items.findIndex(older);
+    return { ...p, items: at === -1 ? [...p.items, item] : p.items.toSpliced(at, 0, item) };
+  });
+}
+
+/**
+ * Takes an item out of every cached feed list straight away, so a swiped row doesn't flash back.
+ * Returns a function that puts it back, for when the server refuses or can't be reached.
+ */
 export function dropFromFeeds(qc: QueryClient, id: string) {
-  qc.setQueriesData<InfiniteData<FeedPageData>>({ queryKey: ["feed"] }, (data) =>
-    data?.pages
-      ? { ...data, pages: data.pages.map((p) => ({ ...p, items: p.items.filter((i) => i.id !== id) })) }
-      : data,
-  );
+  const removed: [QueryKey, FeedItem][] = [];
+  for (const [key, data] of qc.getQueriesData<InfiniteData<FeedPageData>>({ queryKey: ["feed"] })) {
+    const item = data?.pages?.flatMap((p) => p.items).find((i) => i.id === id);
+    if (!data || !item) continue;
+    removed.push([key, item]);
+    qc.setQueryData<InfiniteData<FeedPageData>>(key, {
+      ...data,
+      pages: data.pages.map((p) => ({ ...p, items: p.items.filter((i) => i.id !== id) })),
+    });
+  }
+  return () => {
+    for (const [key, item] of removed) {
+      qc.setQueryData<InfiniteData<FeedPageData>>(key, (data) => data && { ...data, pages: insertItem(data.pages, item) });
+    }
+  };
 }
 
 export function MessageBody({ item }: { item: FeedItem }) {
@@ -142,9 +170,9 @@ function FeedRow({
           <div className="min-w-0 flex-1 space-y-1.5">
             <div className="flex items-start gap-2">
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  {item.priority !== 0 && <PriorityIcon priority={item.priority} className="shrink-0" />}
-                  <h3 className={cn("truncate text-sm", unread ? "font-semibold" : "font-medium")}>
+                <div className="flex items-start gap-1.5">
+                  {item.priority !== 0 && <PriorityIcon priority={item.priority} className="mt-0.5 shrink-0" />}
+                  <h3 className={cn("min-w-0 text-sm wrap-anywhere", unread ? "font-semibold" : "font-medium")}>
                     {item.title || item.appName || "Message"}
                   </h3>
                 </div>
@@ -171,7 +199,7 @@ function FeedRow({
               )}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="ghost" size="icon-xs" aria-label="Message actions" onClick={(e) => e.stopPropagation()}>
+                  <Button variant="ghost" size="icon-xs" className="relative max-sm:after:absolute max-sm:after:-inset-2.5" aria-label="Message actions" onClick={(e) => e.stopPropagation()}>
                     <MoreHorizontal />
                   </Button>
                 </DropdownMenuTrigger>
@@ -231,7 +259,7 @@ function FeedRow({
                       <CheckCheck /> Acknowledge
                     </Button>
                     <span className="text-xs text-muted-foreground">
-                      Repeating until acknowledged · sent {item.receipt.sentCount}×
+                      {item.receipt.repeating ? "Repeating until acknowledged" : "Not repeating"} · sent {item.receipt.sentCount}×
                     </span>
                   </>
                 ) : (
@@ -310,24 +338,30 @@ export function FeedPage() {
     onError: (e) => toast.error(errorMessage(e)),
     onSettled: () => qc.invalidateQueries({ queryKey: ["feed"] }),
   });
-  // Archive and undo share a scope, so an undo waits for the archive it reverses.
+  // Archive and undo share a scope, so an undo waits for the archive it reverses. Offline they
+  // fail straight away rather than waiting for a connection, so the feed never shows a change
+  // the server hasn't made.
   const restore = useMutation({
     scope: { id: "feed-archive" },
+    networkMode: "always",
     mutationFn: (item: FeedItem) => api.restoreItem(item.id),
     onError: (e) => toast.error(errorMessage(e)),
     onSettled: () => qc.invalidateQueries({ queryKey: ["feed"] }),
   });
   const archive = useMutation({
     scope: { id: "feed-archive" },
+    networkMode: "always",
     mutationFn: (item: FeedItem) => api.archiveItem(item.id),
-    onMutate: (item) => {
-      dropFromFeeds(qc, item.id);
+    onMutate: (item) => dropFromFeeds(qc, item.id),
+    onSuccess: (_res, item) =>
       toast("Archived", {
         description: item.title || item.appName || undefined,
         action: { label: "Undo", onClick: () => restore.mutate(item) },
-      });
+      }),
+    onError: (e, _item, putBack) => {
+      putBack?.();
+      toast.error("Couldn't archive the message", { description: errorMessage(e) });
     },
-    onError: (e) => toast.error(errorMessage(e)),
     onSettled: () => qc.invalidateQueries({ queryKey: ["feed"] }),
   });
   const archivedCount = feed.data?.pages[0]?.archived ?? 0;
@@ -336,7 +370,9 @@ export function FeedPage() {
     <>
       <PageHeader
         title="Feed"
-        description={unread ? `${unread} unread` : "You're all caught up"}
+        description={
+          feed.isPending ? "Loading messages…" : feed.isError ? undefined : unread ? `${unread} unread` : "You're all caught up"
+        }
         actions={
           <>
             <Button variant="outline" size="sm" disabled={!unread || markAll.isPending} onClick={() => markAll.mutate()}>
@@ -395,7 +431,22 @@ export function FeedPage() {
       {feed.isPending ? (
         <FeedSkeleton />
       ) : feed.isError ? (
-        <p className="text-sm text-destructive">{errorMessage(feed.error)}</p>
+        <Alert>
+          <TriangleAlert />
+          <AlertTitle>Couldn't load messages</AlertTitle>
+          <AlertDescription>
+            <p>{errorMessage(feed.error)}</p>
+            <Button
+              variant="outline"
+              size="sm"
+              className="text-foreground"
+              disabled={feed.isFetching}
+              onClick={() => void feed.refetch()}
+            >
+              {feed.isFetching ? "Trying again…" : "Try again"}
+            </Button>
+          </AlertDescription>
+        </Alert>
       ) : items.length === 0 ? (
         <Empty className="border border-dashed">
           <EmptyHeader>

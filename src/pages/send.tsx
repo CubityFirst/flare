@@ -18,6 +18,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { api, errorMessage } from "@/lib/api";
 
 const NO_APP = "__none__";
+/** Matches the API's limit on `message`. */
+const MESSAGE_MAX = 4096;
 
 function RecipientInput({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
   const [draft, setDraft] = useState("");
@@ -66,7 +68,7 @@ function RecipientInput({ value, onChange }: { value: string[]; onChange: (v: st
         <div className="flex flex-wrap gap-1.5">
           {suggestions.map((s) => (
             <button key={s} type="button" onClick={() => add(s)}>
-              <Badge variant="outline" className="gap-1 hover:bg-muted">
+              <Badge variant="outline" className="gap-1 hover:bg-muted max-sm:h-9 max-sm:px-3">
                 <Plus className="size-3" />
                 {s}
               </Badge>
@@ -118,9 +120,9 @@ export function SendPage() {
   const send = useMutation({
     mutationFn: () => api.send({ ...body, message }),
     onSuccess: (res) => {
-      toast.success(`Sent to ${res.recipients} ${res.recipients === 1 ? "person" : "people"}`, {
-        description: res.receipt ? `Receipt ${res.receipt}` : undefined,
-      });
+      const sent = `Sent to ${res.recipients} ${res.recipients === 1 ? "person" : "people"}`;
+      if (res.warning) toast.warning(sent, { description: res.warning });
+      else toast.success(sent, { description: res.receipt ? `Receipt ${res.receipt}` : undefined });
       setMessage("");
       setTitle("");
       void qc.invalidateQueries({ queryKey: ["feed"] });
@@ -143,7 +145,8 @@ export function SendPage() {
               <FieldLabel htmlFor="to">To</FieldLabel>
               <RecipientInput value={to} onChange={setTo} />
               <FieldDescription>
-                <code>me</code>, <code>group:&lt;slug&gt;</code>, or the email of someone you share a group with.
+                <code>me</code>, <code>group:&lt;slug&gt;</code>, or the email of someone you share a group with. Press Enter or
+                type a comma after each one.
               </FieldDescription>
             </Field>
             <Field>
@@ -151,22 +154,33 @@ export function SendPage() {
               <Input id="title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={250} placeholder="Optional" />
             </Field>
             <Field>
-              <FieldLabel htmlFor="message">Message</FieldLabel>
+              <div className="flex items-baseline justify-between gap-2">
+                <FieldLabel htmlFor="message">Message</FieldLabel>
+                {/* The field stops at the limit without a word, so count down once it gets close. */}
+                {message.length >= MESSAGE_MAX - 500 && (
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {message.length} / {MESSAGE_MAX}
+                  </span>
+                )}
+              </div>
               <Textarea
                 id="message"
                 required
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
-                maxLength={4096}
+                maxLength={MESSAGE_MAX}
                 rows={4}
                 placeholder="The backup finished in 4m 12s."
               />
               <div className="flex items-center gap-2">
                 <Switch id="html" checked={html} onCheckedChange={setHtml} />
                 <FieldLabel htmlFor="html" className="font-normal">
-                  Allow basic HTML (<code>&lt;b&gt; &lt;i&gt; &lt;u&gt; &lt;a&gt; &lt;font color&gt;</code>)
+                  Allow basic HTML
                 </FieldLabel>
               </div>
+              <FieldDescription>
+                Supported tags: <code>&lt;b&gt; &lt;i&gt; &lt;u&gt; &lt;a&gt; &lt;font color&gt;</code>
+              </FieldDescription>
             </Field>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field>
@@ -202,7 +216,8 @@ export function SendPage() {
                   <Input id="expire" type="number" min={30} max={10800} value={expire} onChange={(e) => setExpire(e.target.value)} />
                 </Field>
                 <FieldDescription className="sm:col-span-2">
-                  Re-sent to every recipient until one of them acknowledges it, or it expires (max 3 hours).
+                  Re-sent to every recipient until one of them acknowledges it, or it expires (max 3 hours). Repeats are at
+                  least 30 seconds apart.
                 </FieldDescription>
               </div>
             )}

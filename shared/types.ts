@@ -99,6 +99,31 @@ export interface Group {
   myRole: "owner" | "member" | null;
   muted: boolean;
   members?: GroupMember[];
+  /** Pending invitations. Only returned to people who can manage the group. */
+  invites?: GroupInvite[];
+}
+
+/** A pending invitation, as the group's owners see it. */
+export interface GroupInvite {
+  id: string;
+  email: string;
+  role: "owner" | "member";
+  invitedBy: string | null;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/** A pending invitation, as the invited person sees it. */
+export interface MyInvite {
+  id: string;
+  groupId: string;
+  groupName: string;
+  groupSlug: string;
+  groupDescription: string | null;
+  role: "owner" | "member";
+  invitedBy: string | null;
+  createdAt: number;
+  expiresAt: number;
 }
 
 export interface Sound {
@@ -121,6 +146,8 @@ export interface Receipt {
   acknowledgedBy: string | null;
   lastSentAt: number | null;
   sentCount: number;
+  /** False when the alert went out once without repeating, because too many were already repeating. */
+  repeating: boolean;
   expired: boolean;
   expireAt: number;
   cancelled: boolean;
@@ -183,6 +210,8 @@ export interface SendMessageResponse {
   id: string;
   recipients: number;
   receipt?: string;
+  /** Set when an urgent alert went out once without repeating, saying why. */
+  warning?: string;
 }
 
 /** The JSON payload delivered to the service worker inside each Web Push message. */

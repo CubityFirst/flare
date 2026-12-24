@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html } from "hono/html";
-import type { AppEnv, Ctx, UserRow } from "../lib/context";
+import { type AppEnv, type Ctx, readBodyLimited, type UserRow } from "../lib/context";
 import { b64urlEncode, randomBytes, randomId, sha256Hex, signValue, utf8, verifySignedValue } from "../lib/encoding";
 import {
   endSessionUrl,
@@ -12,6 +12,7 @@ import {
   oidcConfigured,
   startLogin,
 } from "../lib/oidc";
+import { allowTokenExchange } from "../lib/limits";
 import { createMobileSession, createSession, destroySession } from "../lib/session";
 
 const FLOW_COOKIE = "flare_oidc";
@@ -65,9 +66,9 @@ export async function upsertUser(env: Env, id: OidcIdentity): Promise<UserRow> {
   if (existing) {
     const status = existing.status === "pending" && autoApprove ? "active" : existing.status;
     await env.DB.prepare(
-      "UPDATE users SET email = ?, name = ?, picture = ?, role = ?, status = ?, last_login_at = ? WHERE id = ?",
+      "UPDATE users SET email = ?, email_verified = ?, name = ?, picture = ?, role = ?, status = ?, last_login_at = ? WHERE id = ?",
     )
-      .bind(id.email, id.name, id.picture, role, status, now, existing.id)
+      .bind(id.email, Number(id.emailVerified), id.name, id.picture, role, status, now, existing.id)
       .run();
     return { ...existing, email: id.email, name: id.name, picture: id.picture, role, status, last_login_at: now };
   }
@@ -85,10 +86,10 @@ export async function upsertUser(env: Env, id: OidcIdentity): Promise<UserRow> {
     last_login_at: now,
   };
   await env.DB.prepare(
-    `INSERT INTO users (id, oidc_iss, oidc_sub, email, name, picture, role, status, created_at, last_login_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO users (id, oidc_iss, oidc_sub, email, email_verified, name, picture, role, status, created_at, last_login_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(user.id, user.oidc_iss, user.oidc_sub, user.email, user.name, user.picture, user.role, user.status, now, now)
+    .bind(user.id, user.oidc_iss, user.oidc_sub, user.email, Number(id.emailVerified), user.name, user.picture, user.role, user.status, now, now)
     .run();
   return user;
 }
@@ -142,7 +143,19 @@ const b64urlSha256 = async (s: string) => b64urlEncode(await crypto.subtle.diges
 
 /** Trades a one-time code from the browser for the app's bearer session token. */
 auth.post("/mobile/token", async (c) => {
-  const body = (await c.req.json().catch(() => null)) as { code?: unknown; verifier?: unknown } | null;
+  // Codes are random 256-bit values, but there's no reason to let anyone try many.
+  if (!(await allowTokenExchange(c.env, c.req.header("cf-connecting-ip") ?? "unknown"))) {
+    return c.json({ error: "Too many requests, try again in a minute" }, 429);
+  }
+  // A code and a verifier are well under 1 KB; don't read more from an unauthenticated caller.
+  const raw = new TextDecoder().decode(await readBodyLimited(c, 4096));
+  const body = (() => {
+    try {
+      return JSON.parse(raw) as { code?: unknown; verifier?: unknown } | null;
+    } catch {
+      return null;
+    }
+  })();
   const code = typeof body?.code === "string" ? body.code : "";
   const verifier = typeof body?.verifier === "string" ? body.verifier : "";
   if (!code || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return c.json({ error: "Invalid request" }, 400);

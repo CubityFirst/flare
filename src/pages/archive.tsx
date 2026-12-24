@@ -47,16 +47,24 @@ export function ArchivePage() {
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["feed"] });
   const restore = useMutation({
+    networkMode: "always",
     mutationFn: (item: FeedItem) => api.restoreItem(item.id),
     onMutate: (item) => dropFromFeeds(qc, item.id),
     onSuccess: () => toast.success("Moved back to the feed"),
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e, _item, putBack) => {
+      putBack?.();
+      toast.error("Couldn't restore the message", { description: errorMessage(e) });
+    },
     onSettled: refresh,
   });
   const remove = useMutation({
+    networkMode: "always",
     mutationFn: (item: FeedItem) => api.deleteForever(item.id),
     onMutate: (item) => dropFromFeeds(qc, item.id),
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e, _item, putBack) => {
+      putBack?.();
+      toast.error("Couldn't delete the message", { description: errorMessage(e) });
+    },
     onSettled: refresh,
   });
   const empty = useMutation({

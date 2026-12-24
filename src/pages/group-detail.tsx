@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Crown, LogOut, MoreHorizontal, Trash2, UserPlus } from "lucide-react";
+import { ArrowLeft, Crown, LogOut, Mail, MoreHorizontal, Trash2, UserPlus, X } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
@@ -32,14 +32,18 @@ export function GroupDetailPage() {
   };
   const onError = (e: unknown) => toast.error(errorMessage(e));
 
-  const add = useMutation({
-    mutationFn: () => api.addMember(id, email),
-    onSuccess: () => {
+  const invite = useMutation({
+    mutationFn: () => api.invite(id, email),
+    onSuccess: (inv) => {
       setEmail("");
+      toast.success(`Invitation sent to ${inv.email}`, {
+        description: "They'll see it on their Groups page once they sign in to Flare with that address.",
+      });
       refresh();
     },
     onError,
   });
+  const cancelInvite = useMutation({ mutationFn: (inviteId: string) => api.cancelInvite(id, inviteId), onSuccess: refresh, onError });
   const mute = useMutation({ mutationFn: (muted: boolean) => api.updateMember(id, user.id, { muted }), onSuccess: refresh, onError });
   const setRole = useMutation({
     mutationFn: (m: { userId: string; role: "owner" | "member" }) => api.updateMember(id, m.userId, { role: m.role }),
@@ -69,6 +73,7 @@ export function GroupDetailPage() {
   const g = group.data;
   const canManage = g.myRole === "owner" || user.role === "admin";
   const members = g.members ?? [];
+  const invites = g.invites ?? [];
 
   const memberActions = (m: GroupMember) => {
     if (!canManage || m.userId === user.id) return null;
@@ -79,12 +84,12 @@ export function GroupDetailPage() {
             <MoreHorizontal />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
+        <DropdownMenuContent align="end" className="w-auto max-w-64">
           <DropdownMenuItem onSelect={() => setRole.mutate({ userId: m.userId, role: m.role === "owner" ? "member" : "owner" })}>
             <Crown /> {m.role === "owner" ? "Make member" : "Make owner"}
           </DropdownMenuItem>
           <DropdownMenuItem variant="destructive" onSelect={() => removeMember.mutate(m.userId)}>
-            <Trash2 /> Remove from group
+            <Trash2 /> <span className="min-w-0 wrap-break-word">Remove {m.name ?? m.email} from group</span>
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -113,7 +118,10 @@ export function GroupDetailPage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">Your notifications</CardTitle>
-              <CardDescription>Muted groups still show up in your feed, but don't buzz your devices.</CardDescription>
+              <CardDescription>
+                Muted groups still show up in your feed, but don't buzz your devices. Messages sent straight to you by
+                someone you only share muted groups with are muted too, unless they're an admin.
+              </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-wrap items-center justify-between gap-4">
               <label className="flex items-center gap-2 text-sm">
@@ -121,7 +129,7 @@ export function GroupDetailPage() {
               </label>
               <Confirm
                 title={`Leave ${g.name}?`}
-                description="You'll stop receiving its notifications. An owner can add you back."
+                description="You'll stop receiving its notifications. To rejoin, you'll need a new invitation from an owner."
                 confirmLabel="Leave"
                 onConfirm={() => removeMember.mutateAsync(user.id)}
               >
@@ -142,7 +150,7 @@ export function GroupDetailPage() {
               className="flex gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                add.mutate();
+                invite.mutate();
               }}
             >
               <Input
@@ -150,11 +158,11 @@ export function GroupDetailPage() {
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="Add someone by email"
+                placeholder="Invite someone by email"
                 aria-label="Email address"
               />
-              <Button type="submit" disabled={add.isPending}>
-                <UserPlus /> Add
+              <Button type="submit" disabled={invite.isPending}>
+                <UserPlus /> Invite
               </Button>
             </form>
           )}
@@ -166,11 +174,10 @@ export function GroupDetailPage() {
                   <AvatarFallback>{initials(m.name, m.email)}</AvatarFallback>
                 </Avatar>
                 <div className="min-w-0 flex-1">
-                  <p className="flex items-center gap-2 truncate text-sm font-medium">
-                    {m.name ?? m.email}
-                    {m.userId === user.id && <span className="text-muted-foreground">(you)</span>}
+                  <p className="text-sm font-medium wrap-anywhere">
+                    {m.name ?? m.email} {m.userId === user.id && <span className="text-muted-foreground">(you)</span>}
                   </p>
-                  <p className="truncate text-xs text-muted-foreground">
+                  <p className="text-xs wrap-anywhere text-muted-foreground">
                     {m.name && m.email ? `${m.email} · ` : ""}joined {timeAgo(m.joinedAt)}
                   </p>
                 </div>
@@ -181,6 +188,40 @@ export function GroupDetailPage() {
             ))}
           </ul>
         </section>
+
+        {canManage && invites.length > 0 && (
+          <section className="space-y-3">
+            <h2 className="text-sm font-medium text-muted-foreground">
+              {invites.length} pending {invites.length === 1 ? "invitation" : "invitations"}
+            </h2>
+            <ul className="divide-y rounded-xl border">
+              {invites.map((inv) => (
+                <li key={inv.id} className="flex items-center gap-3 p-3">
+                  <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                    <Mail className="size-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium wrap-anywhere">{inv.email}</p>
+                    <p className="text-xs wrap-anywhere text-muted-foreground">
+                      Invited {timeAgo(inv.createdAt)}
+                      {inv.invitedBy ? ` by ${inv.invitedBy}` : ""} · not joined yet
+                    </p>
+                  </div>
+                  {inv.role === "owner" && <Badge variant="secondary">Owner</Badge>}
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Cancel the invitation for ${inv.email}`}
+                    disabled={cancelInvite.isPending}
+                    onClick={() => cancelInvite.mutate(inv.id)}
+                  >
+                    <X />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         {canManage && (
           <Confirm

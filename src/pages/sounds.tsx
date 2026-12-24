@@ -28,7 +28,7 @@ function SoundRow({ sound, onDelete }: { sound: Sound; onDelete?: () => Promise<
       </Button>
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium">{sound.name}</p>
-        <p className="truncate text-xs text-muted-foreground">
+        <p className="text-xs wrap-anywhere text-muted-foreground">
           <span className="font-mono">{sound.slug}</span>
           {sound.description && ` · ${sound.description}`}
           {sound.size !== undefined && ` · ${bytes(sound.size)}`}
@@ -112,7 +112,14 @@ export function SoundsPage() {
               </Field>
               <Field>
                 <FieldLabel htmlFor="sound-name">Name</FieldLabel>
-                <Input id="sound-name" required maxLength={60} value={name} onChange={(e) => setName(e.target.value)} />
+                <Input
+                  id="sound-name"
+                  required
+                  maxLength={60}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Filled in from the file name"
+                />
               </Field>
               <Button type="submit" disabled={!file || upload.isPending}>
                 {upload.isPending ? "Uploading…" : "Upload"}

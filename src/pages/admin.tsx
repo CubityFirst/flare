@@ -32,17 +32,18 @@ export function AdminPage() {
         {u.picture && <AvatarImage src={u.picture} alt="" />}
         <AvatarFallback>{initials(u.name, u.email)}</AvatarFallback>
       </Avatar>
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium">
+      {/* The basis makes the controls wrap below on phones instead of squeezing the identity. */}
+      <div className="min-w-0 grow basis-48">
+        <p className="text-sm font-medium wrap-anywhere">
           {u.name ?? u.email} {u.id === me.id && <span className="text-muted-foreground">(you)</span>}
         </p>
-        <p className="truncate text-xs text-muted-foreground">
+        <p className="text-xs wrap-anywhere text-muted-foreground">
           {u.name && u.email ? `${u.email} · ` : ""}
           {u.deviceCount} devices · {u.appCount} apps · {u.lastLoginAt ? `seen ${timeAgo(u.lastLoginAt)}` : "never signed in"}
         </p>
       </div>
       {u.status === "pending" ? (
-        <Button size="sm" onClick={() => update.mutate({ id: u.id, status: "active" })}>
+        <Button size="sm" className="ml-auto" onClick={() => update.mutate({ id: u.id, status: "active" })}>
           <Check /> Approve
         </Button>
       ) : (
@@ -52,7 +53,7 @@ export function AdminPage() {
             onValueChange={(status) => update.mutate({ id: u.id, status: status as User["status"] })}
             disabled={u.id === me.id}
           >
-            <SelectTrigger size="sm" className="w-28" aria-label="Status">
+            <SelectTrigger size="sm" className="ml-auto w-28" aria-label={`Status for ${u.name ?? u.email}`}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

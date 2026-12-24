@@ -8,16 +8,31 @@ import type {
   FeedItem,
   FeedPage,
   Group,
+  GroupInvite,
   GroupMember,
   Me,
+  MyInvite,
   Priority,
   Sound,
   User,
 } from "@shared/types";
 import { z } from "zod";
-import { type AppEnv, type AppRow, type Ctx, fail, jsonBody, parse, type UserRow } from "../lib/context";
+import {
+  type AppEnv,
+  type AppRow,
+  type Ctx,
+  fail,
+  jsonBody,
+  mediaType,
+  parse,
+  parseForm,
+  readBodyLimited,
+  type UserRow,
+  withEffectiveRole,
+} from "../lib/context";
 import { randomId, sha256Hex } from "../lib/encoding";
 import { oidcConfigured } from "../lib/oidc";
+import { limitUser } from "../lib/limits";
 import { acknowledgeReceipt, type ReceiptRow, toReceipt } from "../lib/receipts";
 import { sendMessage } from "../lib/send";
 import { loadSessionUser } from "../lib/session";
@@ -271,20 +286,20 @@ api.post("/feed/:id/unread", async (c) => {
 });
 
 api.post("/feed/read-all", async (c) => {
-  await c.env.DB.prepare("UPDATE deliveries SET read_at = ? WHERE user_id = ? AND read_at IS NULL")
+  await c.env.DB.prepare("UPDATE deliveries SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND deleted_at IS NULL")
     .bind(Date.now(), c.get("user").id)
     .run();
   return c.json({ ok: true });
 });
 
-/** Moves a message to the archive, marking it read. */
+/** Moves a message to the archive. Whether it was read is kept, so restoring it brings it back as it was. */
 async function archiveItem(c: Ctx) {
   const now = Date.now();
   const res = await c.env.DB.prepare(
-    `UPDATE deliveries SET deleted_at = COALESCE(deleted_at, ?), read_at = COALESCE(read_at, ?)
+    `UPDATE deliveries SET deleted_at = COALESCE(deleted_at, ?)
      WHERE id = ? AND user_id = ? AND NOT ${PENDING_URGENT}`,
   )
-    .bind(now, now, c.req.param("id"), c.get("user").id, now)
+    .bind(now, c.req.param("id"), c.get("user").id, now)
     .run();
   if (!res.meta.changes) {
     const exists = await c.env.DB.prepare("SELECT 1 FROM deliveries WHERE id = ? AND user_id = ?")
@@ -339,6 +354,8 @@ async function loadOwnApp(c: Ctx, id: string): Promise<AppRow> {
 }
 
 api.post("/messages", async (c) => {
+  // Shares the account's limit with its API keys.
+  await limitUser(c.env, c.get("user").id);
   const body = (await jsonBody(c)) as Record<string, unknown>;
   const app = typeof body.app_id === "string" && body.app_id ? await loadOwnApp(c, body.app_id) : null;
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, c.get("user"), app, body);
@@ -728,7 +745,15 @@ api.get("/groups/:id", async (c) => {
     muted: Boolean(m.muted),
     joinedAt: m.created_at,
   }));
-  return c.json<Group>({ ...toGroup(g), members });
+  const canManage = g.my_role === "owner" || c.get("user").role === "admin";
+  const invites = canManage
+    ? (
+        await c.env.DB.prepare(`${INVITE_SELECT} WHERE i.group_id = ? AND i.created_at > ? ORDER BY i.created_at DESC`)
+          .bind(g.id, Date.now() - INVITE_TTL)
+          .all<InviteRow>()
+      ).results.map(toInvite)
+    : undefined;
+  return c.json<Group>({ ...toGroup(g), members, ...(invites ? { invites } : {}) });
 });
 
 api.patch("/groups/:id", async (c) => {
@@ -751,22 +776,171 @@ api.delete("/groups/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-api.post("/groups/:id/members", async (c) => {
-  const g = await loadGroup(c, c.req.param("id"), "owner");
+// ---------------------------------------------------------------------------
+// Group invitations. Nobody joins a group without accepting, because membership lets the
+// other members send to you directly (see resolveRecipients in lib/send.ts).
+
+/** How long an invitation stays open. */
+export const INVITE_TTL = 30 * 86400_000;
+/** Open invitations a group can have at once. */
+export const MAX_PENDING_INVITES = 50;
+
+interface InviteRow {
+  id: string;
+  group_id: string;
+  email: string;
+  role: "owner" | "member";
+  invited_by_name: string | null;
+  created_at: number;
+}
+
+const toInvite = (r: InviteRow): GroupInvite => ({
+  id: r.id,
+  email: r.email,
+  role: r.role,
+  invitedBy: r.invited_by_name,
+  createdAt: r.created_at,
+  expiresAt: r.created_at + INVITE_TTL,
+});
+
+const INVITE_SELECT = `
+  SELECT i.*, COALESCE(u.name, u.email) AS invited_by_name
+  FROM group_invites i LEFT JOIN users u ON u.id = i.invited_by`;
+
+/**
+ * Invites someone by email. The answer is the same whether or not the address has an account,
+ * so this can't be used to find out who uses Flare. The invitation shows up on the person's
+ * Groups page once they sign in with that address.
+ */
+async function inviteMember(c: Ctx) {
+  const g = await loadGroup(c, c.req.param("id")!, "owner");
   const input = parse(
-    z.object({ email: z.string().trim().toLowerCase().email(), role: z.enum(["owner", "member"]).optional() }),
+    z.object({ email: z.string().trim().toLowerCase().email().max(320), role: z.enum(["owner", "member"]).optional() }),
     await jsonBody(c),
   );
-  const target = await c.env.DB.prepare("SELECT id FROM users WHERE email = ? COLLATE NOCASE AND status = 'active'")
-    .bind(input.email)
-    .first<{ id: string }>();
-  if (!target) fail(404, "No approved user with that email. They need to sign in to Flare first.");
-  await c.env.DB.prepare(
-    "INSERT INTO group_members (group_id, user_id, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+  const now = Date.now();
+  // Members are listed on the group page already, so saying so reveals nothing new.
+  const member = await c.env.DB.prepare(
+    "SELECT 1 FROM group_members gm JOIN users u ON u.id = gm.user_id WHERE gm.group_id = ? AND u.email = ? COLLATE NOCASE",
   )
-    .bind(g.id, target.id, input.role ?? "member", Date.now())
+    .bind(g.id, input.email)
+    .first();
+  if (member) fail(409, "They're already in this group");
+  const pending = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM group_invites WHERE group_id = ? AND created_at > ? AND email != ?",
+  )
+    .bind(g.id, now - INVITE_TTL, input.email)
+    .first<{ n: number }>();
+  if ((pending?.n ?? 0) >= MAX_PENDING_INVITES) {
+    fail(400, `A group can have at most ${MAX_PENDING_INVITES} open invitations. Cancel some first.`);
+  }
+  // Inviting the same address again renews the invitation. A decline stands, so re-inviting
+  // can't be used to keep putting an invitation in front of someone who said no.
+  const user = c.get("user");
+  const row = await c.env.DB.prepare(
+    `INSERT INTO group_invites (id, group_id, email, role, invited_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (group_id, email) DO UPDATE SET role = excluded.role, invited_by = excluded.invited_by,
+       created_at = excluded.created_at
+     RETURNING *`,
+  )
+    .bind(randomId(), g.id, input.email, input.role ?? "member", user.id, now)
+    .first<Omit<InviteRow, "invited_by_name">>();
+  return c.json(toInvite({ ...row!, invited_by_name: user.name ?? user.email }), 201);
+}
+
+api.post("/groups/:id/invites", inviteMember);
+// The old "add member" route, for web app tabs still running the previous version.
+api.post("/groups/:id/members", inviteMember);
+
+api.delete("/groups/:id/invites/:inviteId", async (c) => {
+  const g = await loadGroup(c, c.req.param("id"), "owner");
+  await c.env.DB.prepare("DELETE FROM group_invites WHERE id = ? AND group_id = ?")
+    .bind(c.req.param("inviteId"), g.id)
     .run();
-  return c.json({ ok: true }, 201);
+  return c.json({ ok: true });
+});
+
+interface MyInviteRow {
+  id: string;
+  group_id: string;
+  role: "owner" | "member";
+  created_at: number;
+  group_name: string;
+  group_slug: string;
+  group_description: string | null;
+  invited_by_name: string | null;
+}
+
+/**
+ * SQL matching the open invitations (alias `i`) addressed to a user: the user's email, which
+ * the identity provider must have verified, not expired and not declined. Bind with
+ * `openInviteArgs`.
+ */
+const OPEN_INVITE = `i.email = (SELECT email FROM users WHERE id = ? AND email_verified = 1)
+  AND i.created_at > ? AND i.declined_at IS NULL`;
+const openInviteArgs = (c: Ctx) => [c.get("user").id, Date.now() - INVITE_TTL];
+
+/** Open invitations for the signed-in user, leaving out groups they're already in. */
+async function myInvites(c: Ctx, id?: string) {
+  const { results } = await c.env.DB.prepare(
+    `SELECT i.id, i.group_id, i.role, i.created_at, g.name AS group_name, g.slug AS group_slug,
+            g.description AS group_description, COALESCE(u.name, u.email) AS invited_by_name
+     FROM group_invites i JOIN groups g ON g.id = i.group_id LEFT JOIN users u ON u.id = i.invited_by
+     WHERE ${OPEN_INVITE} ${id ? "AND i.id = ?" : ""}
+       AND NOT EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = i.group_id AND gm.user_id = ?)
+     ORDER BY i.created_at DESC`,
+  )
+    .bind(...openInviteArgs(c), ...(id ? [id] : []), c.get("user").id)
+    .all<MyInviteRow>();
+  return results;
+}
+
+api.get("/invites", async (c) =>
+  c.json<MyInvite[]>(
+    (await myInvites(c)).map((r) => ({
+      id: r.id,
+      groupId: r.group_id,
+      groupName: r.group_name,
+      groupSlug: r.group_slug,
+      groupDescription: r.group_description,
+      role: r.role,
+      invitedBy: r.invited_by_name,
+      createdAt: r.created_at,
+      expiresAt: r.created_at + INVITE_TTL,
+    })),
+  ),
+);
+
+api.post("/invites/:id/accept", async (c) => {
+  const id = c.req.param("id");
+  const userId = c.get("user").id;
+  // Both statements re-check the invitation, so one cancelled or changed since it was shown
+  // grants nothing more than it says now.
+  const [, used] = await c.env.DB.batch<{ group_id: string }>([
+    c.env.DB.prepare(
+      `INSERT INTO group_members (group_id, user_id, role, created_at)
+       SELECT i.group_id, ?, i.role, ? FROM group_invites i WHERE i.id = ? AND ${OPEN_INVITE}
+       ON CONFLICT DO NOTHING`,
+    ).bind(userId, Date.now(), id, ...openInviteArgs(c)),
+    c.env.DB.prepare(`DELETE FROM group_invites AS i WHERE i.id = ? AND ${OPEN_INVITE} RETURNING group_id`).bind(
+      id,
+      ...openInviteArgs(c),
+    ),
+  ]);
+  const groupId = used?.results[0]?.group_id;
+  if (!groupId) fail(404, "Invitation not found. It may have expired or been cancelled.");
+  return c.json(toGroup(await loadGroup(c, groupId, "member")));
+});
+
+/**
+ * Declining hides the invitation from the invitee. The owners still see it as pending until it
+ * expires, the same as an invitation to an address with no account.
+ */
+api.post("/invites/:id/decline", async (c) => {
+  await c.env.DB.prepare(`UPDATE group_invites AS i SET declined_at = ? WHERE i.id = ? AND ${OPEN_INVITE}`)
+    .bind(Date.now(), c.req.param("id"), ...openInviteArgs(c))
+    .run();
+  return c.json({ ok: true });
 });
 
 api.patch("/groups/:id/members/:userId", async (c) => {
@@ -812,7 +986,13 @@ api.delete("/groups/:id/members/:userId", async (c) => {
   const targetId = c.req.param("userId");
   const g = await loadGroup(c, c.req.param("id"), targetId === user.id ? "member" : "owner");
   await assertAnotherOwner(c, g.id, targetId);
-  await c.env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(g.id, targetId).run();
+  await c.env.DB.batch([
+    c.env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(g.id, targetId),
+    // An invitation renewed while they were joining mustn't let them back in without a new one.
+    c.env.DB.prepare(
+      "DELETE FROM group_invites WHERE group_id = ? AND email = (SELECT email FROM users WHERE id = ?)",
+    ).bind(g.id, targetId),
+  ]);
   return c.json({ ok: true });
 });
 
@@ -856,7 +1036,10 @@ api.get("/sounds", async (c) => {
 
 api.post("/sounds", async (c) => {
   const user = c.get("user");
-  const form = await c.req.parseBody();
+  // Leave room for the multipart framing and the name field around a maximum-size file.
+  if (mediaType(c) !== "multipart/form-data") fail(400, "Upload the sound as multipart/form-data");
+  const body = await readBodyLimited(c, MAX_SOUND_BYTES + 64 * 1024);
+  const form = Object.fromEntries((await parseForm(c, body)).entries());
   const file = form.file;
   if (!(file instanceof File)) fail(400, "file is required");
   if (file.size > MAX_SOUND_BYTES) fail(400, "Sounds must be 1 MB or smaller");
@@ -921,7 +1104,7 @@ api.get("/admin/users", async (c) => {
             (SELECT COUNT(*) FROM apps a WHERE a.user_id = u.id) AS app_count
      FROM users u ORDER BY u.status = 'pending' DESC, u.created_at DESC`,
   ).all<UserRow & { device_count: number; app_count: number }>();
-  return c.json(results.map((u) => ({ ...toUser(u), deviceCount: u.device_count, appCount: u.app_count })));
+  return c.json(results.map((u) => ({ ...toUser(withEffectiveRole(u)), deviceCount: u.device_count, appCount: u.app_count })));
 });
 
 api.patch("/admin/users/:id", async (c) => {
@@ -938,5 +1121,5 @@ api.patch("/admin/users/:id", async (c) => {
   if (row.status === "disabled") {
     await c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id).run();
   }
-  return c.json(toUser(row));
+  return c.json(toUser(withEffectiveRole(row)));
 });

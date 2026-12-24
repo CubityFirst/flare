@@ -165,7 +165,10 @@ function RenameDialog({ device, onClose }: { device: Device | null; onClose: () 
           <DialogHeader>
             <DialogTitle>Rename device</DialogTitle>
           </DialogHeader>
-          <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required autoFocus />
+          <Field>
+            <FieldLabel htmlFor="device-name">Device name</FieldLabel>
+            <Input id="device-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required autoFocus />
+          </Field>
           <DialogFooter>
             <Button type="submit" disabled={save.isPending}>
               Save
@@ -208,8 +211,11 @@ export function DevicesPage() {
                   <Laptop className="size-5 shrink-0 text-muted-foreground" />
                 )}
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium">{d.name}</p>
-                  <p className="truncate text-xs text-muted-foreground">
+                  <p className="flex items-center gap-2 text-sm font-medium">
+                    <span className="truncate">{d.name}</span>
+                    {!d.enabled && <Badge variant="outline">Paused</Badge>}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
                     Added {timeAgo(d.createdAt)}
                     {d.lastPushAt && ` · last notification ${timeAgo(d.lastPushAt)}`}
                   </p>

@@ -13,7 +13,7 @@ Android app in `mobile/`. Sign-in is through cubityfir.st.
 - **Feed** of recent notifications with unread state, read/unread and delete.
 - **Apps and API keys:** one app per service, each with its own revocable keys.
 - **Priorities** from feed-only to urgent. Urgent alerts repeat until someone acknowledges them.
-- **Groups** to notify several people at once, with per-member mute.
+- **Groups** to notify several people at once. People join by accepting an invitation, and each member can mute a group.
 - **Sounds:** built-in sounds plus your own uploads.
 - **Pushover compatible**, so Home Assistant, Uptime Kuma and similar tools can point at Flare.
 
@@ -56,10 +56,37 @@ with `npx cf workers secrets update <NAME> --worker flare`.
 
 Builds don't apply database migrations. After adding a file in `migrations/`, run `npm run db:migrate:remote`.
 
+## Deploy your own
+
+The config is set up for `flare.cubityfir.st`. To run your own copy on Cloudflare:
+
+1. Create the database with `npx cf d1 create --name flare`.
+2. Edit the **deployment settings** block at the top of `cloudflare.config.ts`: your domain (a zone on your
+   account), the D1 ID, your OIDC issuer, client ID and scopes, and `vapidSubject`. Set `oidcWorker` to `null`
+   unless your provider is a Worker in the same account. Put the same D1 ID in the `db:migrate:remote` script
+   in `package.json`.
+3. Apply the migrations with `npm run db:migrate:remote`.
+4. Put the secrets in a gitignored `.prod.secrets`: `SESSION_SECRET` (any long random string),
+   `OIDC_CLIENT_SECRET`, and `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` from `npm run vapid`. Then run
+   `npm run deploy -- --secrets-file .prod.secrets`. `FCM_SERVICE_ACCOUNT` is optional, and only needed for the
+   Android app.
+
+Sign-in works with any OpenID Connect provider that supports the authorization code flow with PKCE. Register
+Flare as a confidential client (`client_secret_basic`) with the callback `https://<domain>/auth/callback` and
+the post-logout URL `https://<domain>/`. `scripts/oidc-client.mjs` does this by dynamic client registration,
+but it's written for cubityfir.st, so most providers need it done by hand.
+
+Flare takes admin rights from a `roles` claim in the ID token: users whose roles include `admin` are admins.
+Everyone else waits for an admin to approve them, unless you set `oidcAccessClaim` and `oidcAccessValue` to
+approve users automatically. If your provider doesn't know the `roles` scope, drop it from `oidcScopes` and add
+the claim another way.
+
+For the Android app, build with `FLARE_URL=https://<domain>` and your own `google-services.json`, and set
+`FCM_SERVICE_ACCOUNT` to a service account key from the same Firebase project.
+
 ## Not done yet
 
 - An iOS app
-- Rate limiting per key
 - Quiet hours
 - Attachments and images
 - Per-device priority filters

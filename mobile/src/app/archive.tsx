@@ -5,7 +5,6 @@ import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, 
 import Animated, { LinearTransition } from "react-native-reanimated";
 import type { FeedItem } from "../../../shared/types";
 import { FeedRow, FeedSeparator } from "../components/feed-row";
-import { useSnackbar } from "../components/snackbar";
 import { DELETE_RED, SwipeRow } from "../components/swipe-row";
 import { Button, Centered } from "../components/ui";
 import { useArchive, useFeedActions } from "../lib/queries";
@@ -15,7 +14,6 @@ export default function ArchiveScreen() {
   const c = useColors();
   const router = useRouter();
   const archive = useArchive();
-  const snack = useSnackbar();
   const { restore, deleteForever, emptyArchive } = useFeedActions();
   const items = useMemo(() => archive.data?.pages.flatMap((p) => p.items) ?? [], [archive.data]);
   const total = archive.data?.pages[0]?.archived ?? 0;
@@ -26,7 +24,7 @@ export default function ArchiveScreen() {
       {
         text: "Delete",
         style: "destructive",
-        onPress: () => deleteForever.mutate(item.id, { onError: (e) => snack(`Couldn't delete: ${e.message}`) }),
+        onPress: () => deleteForever.mutate(item.id),
       },
     ]);
   }
@@ -47,11 +45,7 @@ export default function ArchiveScreen() {
                   {
                     text: "Delete all",
                     style: "destructive",
-                    onPress: () =>
-                      emptyArchive.mutate(undefined, {
-                        onSuccess: () => snack("Archive emptied"),
-                        onError: (e) => snack(`Couldn't empty the archive: ${e.message}`),
-                      }),
+                    onPress: () => emptyArchive.mutate(),
                   },
                 ])
               }
@@ -96,10 +90,7 @@ export default function ArchiveScreen() {
               icon: "archive-arrow-up-outline",
               color: c.accent,
               removes: true,
-              onSwipe: () => {
-                restore.mutate(item.id, { onError: (e) => snack(`Couldn't restore: ${e.message}`) });
-                snack("Moved back to the feed");
-              },
+              onSwipe: () => restore.mutate(item.id),
             }}
             right={{ label: "Delete", icon: "delete-forever-outline", color: DELETE_RED, onSwipe: () => confirmDelete(item) }}
           >

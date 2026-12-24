@@ -1,9 +1,11 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "./lib/context";
-import { api } from "./routes/api";
+import { api, INVITE_TTL } from "./routes/api";
+import { MOBILE_MAX_AGE, WEB_MAX_AGE } from "./lib/session";
 import { auth } from "./routes/auth";
 import { pushoverCompat, v1 } from "./routes/v1";
+import { wellKnown } from "./routes/well-known";
 
 export { UrgentAlert } from "./durable/urgent";
 
@@ -22,6 +24,7 @@ app.route("/api/v1", v1);
 app.route("/api", api);
 app.route("/auth", auth);
 app.route("/1", pushoverCompat);
+app.route("/.well-known", wellKnown);
 
 async function cleanup(env: Env) {
   const now = Date.now();
@@ -32,7 +35,14 @@ async function cleanup(env: Env) {
       `DELETE FROM messages WHERE (created_at < ? OR (expires_at IS NOT NULL AND expires_at < ?))
        AND id NOT IN (SELECT message_id FROM receipts WHERE acknowledged_at IS NULL AND cancelled_at IS NULL AND expire_at > ?)`,
     ).bind(cutoff, now - 86400_000, now),
-    env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
+    // Also sessions past their maximum age that were renewed beyond it before the cap existed.
+    env.DB.prepare(
+      `DELETE FROM sessions WHERE expires_at < ?
+       OR (kind = 'mobile' AND created_at < ?) OR (kind != 'mobile' AND created_at < ?)`,
+    ).bind(now, now - MOBILE_MAX_AGE, now - WEB_MAX_AGE),
+    // Single-use app sign-in codes live for minutes; drop any that were never redeemed.
+    env.DB.prepare("DELETE FROM mobile_codes WHERE expires_at < ?").bind(now),
+    env.DB.prepare("DELETE FROM group_invites WHERE created_at <= ?").bind(now - INVITE_TTL),
   ]);
 }
 

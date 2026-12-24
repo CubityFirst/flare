@@ -5,7 +5,9 @@ import type {
   FeedItem,
   FeedPage,
   Group,
+  GroupInvite,
   Me,
+  MyInvite,
   Priority,
   SendMessageRequest,
   SendMessageResponse,
@@ -100,7 +102,11 @@ export const api = {
   updateGroup: (id: string, body: { name?: string; slug?: string; description?: string | null }) =>
     patch<Group>(`/api/groups/${id}`, body),
   deleteGroup: (id: string) => del(`/api/groups/${id}`),
-  addMember: (id: string, email: string) => post(`/api/groups/${id}/members`, { email }),
+  invite: (id: string, email: string) => post<GroupInvite>(`/api/groups/${id}/invites`, { email }),
+  cancelInvite: (id: string, inviteId: string) => del(`/api/groups/${id}/invites/${inviteId}`),
+  myInvites: () => get<MyInvite[]>("/api/invites"),
+  acceptInvite: (inviteId: string) => post<Group>(`/api/invites/${inviteId}/accept`),
+  declineInvite: (inviteId: string) => post(`/api/invites/${inviteId}/decline`),
   updateMember: (id: string, userId: string, body: { role?: "owner" | "member"; muted?: boolean }) =>
     patch(`/api/groups/${id}/members/${userId}`, body),
   removeMember: (id: string, userId: string) => del(`/api/groups/${id}/members/${userId}`),

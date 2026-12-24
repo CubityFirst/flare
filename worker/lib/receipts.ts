@@ -25,6 +25,7 @@ export function toReceipt(r: ReceiptRow & { acknowledged_by_name?: string | null
     acknowledgedBy: r.acknowledged_by_name ?? null,
     lastSentAt: r.last_sent_at,
     sentCount: r.sent_count,
+    repeating: r.retry_seconds > 0,
     expired: r.expired_at !== null || (r.acknowledged_at === null && Date.now() >= r.expire_at),
     expireAt: r.expire_at,
     cancelled: r.cancelled_at !== null,
@@ -34,12 +35,12 @@ export function toReceipt(r: ReceiptRow & { acknowledged_by_name?: string | null
 
 export async function getReceipt(env: Env, id: string) {
   return env.DB.prepare(
-    `SELECT r.*, m.app_id, m.sender_user_id, COALESCE(u.name, u.email) AS acknowledged_by_name
-     FROM receipts r JOIN messages m ON m.id = r.message_id LEFT JOIN users u ON u.id = r.acknowledged_by
+    `SELECT r.*, m.app_id, m.sender_user_id
+     FROM receipts r JOIN messages m ON m.id = r.message_id
      WHERE r.id = ?`,
   )
     .bind(id)
-    .first<ReceiptRow & { app_id: string | null; sender_user_id: string | null; acknowledged_by_name: string | null }>();
+    .first<ReceiptRow & { app_id: string | null; sender_user_id: string | null }>();
 }
 
 async function stopRepeats(env: Env, id: string) {
@@ -80,19 +81,18 @@ export async function cancelReceipt(env: Env, id: string) {
 }
 
 async function runCallback(env: Env, id: string) {
-  const r = await env.DB.prepare(
-    `SELECT r.callback_url, r.acknowledged_at, r.message_id, u.email FROM receipts r
-     LEFT JOIN users u ON u.id = r.acknowledged_by WHERE r.id = ?`,
-  )
+  const r = await env.DB.prepare("SELECT callback_url, acknowledged_at, acknowledged_by, message_id FROM receipts WHERE id = ?")
     .bind(id)
-    .first<{ callback_url: string | null; acknowledged_at: number; message_id: string; email: string | null }>();
+    .first<{ callback_url: string | null; acknowledged_at: number; acknowledged_by: string | null; message_id: string }>();
   if (!r?.callback_url) return;
   const body = new URLSearchParams({
     receipt: id,
     request: r.message_id,
     acknowledged: "1",
     acknowledged_at: String(Math.floor(r.acknowledged_at / 1000)),
-    acknowledged_by: r.email ?? "",
+    // The callback URL can be any third-party service, so send the user's opaque Flare ID (like
+    // Pushover's user key) rather than their email address.
+    acknowledged_by: r.acknowledged_by ?? "",
   });
   const res = await fetch(r.callback_url, {
     method: "POST",

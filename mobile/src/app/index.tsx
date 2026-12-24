@@ -3,9 +3,7 @@ import { Link, Stack, useRouter } from "expo-router";
 import { useMemo } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, View } from "react-native";
 import Animated, { LinearTransition } from "react-native-reanimated";
-import type { FeedItem } from "../../../shared/types";
 import { FeedRow, FeedSeparator, isPendingUrgent } from "../components/feed-row";
-import { useSnackbar } from "../components/snackbar";
 import { ARCHIVE_GREY, SwipeRow } from "../components/swipe-row";
 import { Button, Centered } from "../components/ui";
 import { ApiError } from "../lib/api";
@@ -88,17 +86,11 @@ function FeedList() {
   const c = useColors();
   const router = useRouter();
   const feed = useFeed();
-  const snack = useSnackbar();
-  const { readAll, markRead, markUnread, archive, restore, archiveRead } = useFeedActions();
+  const { readAll, markRead, markUnread, archive, archiveRead } = useFeedActions();
   const items = useMemo(() => feed.data?.pages.flatMap((p) => p.items) ?? [], [feed.data]);
   const unread = feed.data?.pages[0]?.unread ?? 0;
   const archived = feed.data?.pages[0]?.archived ?? 0;
   const anyRead = items.some((i) => i.readAt !== null && !isPendingUrgent(i));
-
-  function archiveItem(item: FeedItem) {
-    archive.mutate(item.id, { onError: (e) => snack(`Couldn't archive: ${e.message}`) });
-    snack("Archived", { label: "Undo", onPress: () => restore.mutate(item.id) });
-  }
 
   if (feed.isPending) {
     return (
@@ -140,7 +132,7 @@ function FeedList() {
             right={
               locked
                 ? undefined
-                : { label: "Archive", icon: "archive-arrow-down-outline", color: ARCHIVE_GREY, onSwipe: () => archiveItem(item), removes: true }
+                : { label: "Archive", icon: "archive-arrow-down-outline", color: ARCHIVE_GREY, onSwipe: () => archive.mutate(item.id), removes: true }
             }
           >
             <FeedRow item={item} onPress={() => router.push(`/item/${item.id}`)} />
@@ -165,15 +157,7 @@ function FeedList() {
               </Pressable>
             ) : null}
             {anyRead ? (
-              <Pressable
-                onPress={() =>
-                  archiveRead.mutate(undefined, {
-                    onSuccess: () => snack("Read messages archived"),
-                    onError: (e) => snack(`Couldn't archive: ${e.message}`),
-                  })
-                }
-                hitSlop={8}
-              >
+              <Pressable onPress={() => archiveRead.mutate()} hitSlop={8}>
                 <Text style={[styles.headerAction, { color: c.accent }]}>Archive read</Text>
               </Pressable>
             ) : null}

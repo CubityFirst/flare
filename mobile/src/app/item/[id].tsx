@@ -3,7 +3,6 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect } from "react";
 import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { Receipt } from "../../../../shared/types";
-import { useSnackbar } from "../../components/snackbar";
 import { Button, Centered, PriorityBadge } from "../../components/ui";
 import { fullTime, plainText } from "../../lib/format";
 import { useFeedActions, useFeedItem } from "../../lib/queries";
@@ -14,7 +13,6 @@ export default function Item() {
   const c = useColors();
   const router = useRouter();
   const item = useFeedItem(id);
-  const snack = useSnackbar();
   const { markRead, markUnread, archive, restore, deleteForever, acknowledge } = useFeedActions();
   const data = item.data;
 
@@ -56,8 +54,7 @@ export default function Item() {
                   accessibilityLabel="Move back to the feed"
                   hitSlop={10}
                   onPress={() => {
-                    restore.mutate(data.id, { onError: (e) => snack(`Couldn't restore: ${e.message}`) });
-                    snack("Moved back to the feed");
+                    restore.mutate(data.id);
                     router.back();
                   }}
                 >
@@ -73,7 +70,7 @@ export default function Item() {
                         text: "Delete",
                         style: "destructive",
                         onPress: () => {
-                          deleteForever.mutate(data.id, { onError: (e) => snack(`Couldn't delete: ${e.message}`) });
+                          deleteForever.mutate(data.id);
                           router.back();
                         },
                       },
@@ -101,9 +98,7 @@ export default function Item() {
                     accessibilityLabel="Archive"
                     hitSlop={10}
                     onPress={() => {
-                      const id = data.id;
-                      archive.mutate(id, { onError: (e) => snack(`Couldn't archive: ${e.message}`) });
-                      snack("Archived", { label: "Undo", onPress: () => restore.mutate(id) });
+                      archive.mutate(data.id);
                       router.back();
                     }}
                   >
@@ -142,7 +137,9 @@ export default function Item() {
             {pendingAck ? (
               <>
                 <Text style={{ color: c.muted, fontSize: 14, lineHeight: 20 }}>
-                  This alert keeps repeating until someone acknowledges it.
+                  {receipt.repeating
+                    ? "This alert keeps repeating until someone acknowledges it."
+                    : "This alert won't repeat: too many alerts were already repeating."}
                 </Text>
                 <Button
                   title="Acknowledge"

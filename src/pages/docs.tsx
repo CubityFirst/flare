@@ -1,12 +1,19 @@
+import { Link } from "react-router";
 import { CodeBlock } from "@/components/copy-button";
 import { PageHeader } from "@/components/page";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  USER_REQUESTS_PER_MINUTE,
+  MAX_REPEATING_PER_APP,
+  MAX_REPEATING_PER_RECIPIENT,
+  MAX_REPEATING_PER_SENDER,
+} from "@shared/limits";
 
 const PARAMS: [string, string, string][] = [
   ["message", "string, required", "The body, up to 4096 characters."],
   ["title", "string", "Defaults to the app name."],
-  ["to", "string or string[]", 'Recipients: "me" (default), "group:<slug>", or "user:<email>". Comma-separated strings work too.'],
+  ["to", "string or string[]", 'Recipients: "me" (default), "group:<slug>", or "user:<email>" for someone you share a group with. Comma-separated strings work too.'],
   ["priority", "-2 to 2", "-2 feed only, -1 quiet, 0 normal, 1 high (stays on screen), 2 urgent (repeats until acknowledged)."],
   ["sound", "string", "A built-in sound or one of your uploaded sounds, by slug."],
   ["url", "string", "A link shown with the message."],
@@ -27,8 +34,15 @@ export function DocsPage() {
         <section className="space-y-3">
           <h2 className="text-lg font-semibold">Authentication</h2>
           <p className="text-muted-foreground">
-            Create an app on the <strong>Apps &amp; API keys</strong> page and use its key as a bearer token. You can also pass it
-            as an <code>X-API-Key</code> header or a <code>token</code> field.
+            Create an app on the{" "}
+            <Link className="font-medium text-foreground underline underline-offset-4" to="/apps">
+              Apps &amp; API keys
+            </Link>{" "}
+            page and use its key as a bearer token. You can also pass it
+            as an <code>X-API-Key</code> header or a <code>token</code> field in the body. Keys in the URL (<code>?token=</code>) are
+            refused, because URLs end up in logs, except on the Pushover-compatible <code>GET</code> endpoints, which have no other
+            way to send one. Send requests are limited to 64 KB, or 8 MB on the Pushover endpoint, where clients may attach an
+            image (Flare ignores attachments).
           </p>
         </section>
 
@@ -110,7 +124,7 @@ requests.post(
               </TableHeader>
               <TableBody>
                 {PARAMS.map(([field, type, desc]) => (
-                  <TableRow key={field}>
+                  <TableRow key={field} className="*:align-top">
                     <TableCell className="font-mono text-xs">{field}</TableCell>
                     <TableCell className="text-xs whitespace-nowrap text-muted-foreground">{type}</TableCell>
                     <TableCell className="text-xs whitespace-normal">{desc}</TableCell>
@@ -140,7 +154,21 @@ curl -X POST ${origin}/api/v1/receipts/$RECEIPT/cancel -H "Authorization: Bearer
           />
           <p className="text-muted-foreground">
             If you set <code>callback</code>, Flare POSTs <code>receipt</code>, <code>acknowledged=1</code>,{" "}
-            <code>acknowledged_at</code> (Unix seconds) and <code>acknowledged_by</code> (email) to it, form-encoded.
+            <code>acknowledged_at</code> (Unix seconds) and <code>acknowledged_by</code> (the acknowledging user's Flare ID, not their email) to it, form-encoded.
+          </p>
+        </section>
+
+        <section className="space-y-3">
+          <h2 className="text-lg font-semibold">Limits</h2>
+          <p className="text-muted-foreground">
+            Each account can send {USER_REQUESTS_PER_MINUTE} messages a minute, however many API keys it has. Past that, sends
+            get a <code>429</code> until the minute is up. Checking and cancelling receipts don't count.
+          </p>
+          <p className="text-muted-foreground">
+            Urgent alerts only repeat while there are fewer than {MAX_REPEATING_PER_APP} repeating alerts from the same app,{" "}
+            {MAX_REPEATING_PER_SENDER} from you in total, and {MAX_REPEATING_PER_RECIPIENT} from you to any one recipient. Past
+            that, a new urgent alert is still delivered and can be acknowledged, but it doesn't repeat, and the response
+            includes a <code>warning</code> saying why.
           </p>
         </section>
 
