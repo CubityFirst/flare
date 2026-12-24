@@ -49,7 +49,8 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { useMe } from "@/hooks/use-me";
-import { api } from "@/lib/api";
+import { usePushActive } from "@/hooks/use-push-active";
+import { unreadCountQuery } from "@/lib/feed-cache";
 import { initials } from "@/lib/format";
 import { signOut } from "@/lib/session";
 import { playSound } from "@/lib/sounds";
@@ -68,9 +69,8 @@ const MANAGE_NAV = [
   { to: "/docs", label: "API docs", icon: BookOpen },
 ];
 
-/** Under the ["feed"] key so every feed invalidation refreshes it too. */
 function useUnreadCount() {
-  const q = useQuery({ queryKey: ["feed", "count"], queryFn: api.unreadCount, refetchInterval: 60_000 });
+  const q = useQuery({ ...unreadCountQuery, refetchInterval: usePushActive() ? 5 * 60_000 : 60_000 });
   return q.data?.unread ?? 0;
 }
 

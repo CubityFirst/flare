@@ -22,6 +22,7 @@ import {
   type AppRow,
   type Ctx,
   fail,
+  flexibleBody,
   jsonBody,
   mediaType,
   parse,
@@ -113,6 +114,7 @@ interface FeedRow {
   url_title: string | null;
   app_name: string | null;
   sender_name: string | null;
+  from_me: number | null;
   group_name: string | null;
   r_id: string | null;
   r_retry_seconds: number;
@@ -141,6 +143,7 @@ function toFeedItem(r: FeedRow): FeedItem {
     urlTitle: r.url_title,
     appName: r.app_name,
     senderName: r.sender_name,
+    fromMe: Boolean(r.from_me),
     groupName: r.group_name,
     createdAt: r.created_at,
     readAt: r.read_at,
@@ -169,7 +172,7 @@ function toFeedItem(r: FeedRow): FeedItem {
 const FEED_SELECT = `
   SELECT d.id, d.message_id, d.created_at, d.read_at, d.deleted_at,
          m.title, m.body, m.html, m.priority, m.sound, m.sound_url, m.url, m.url_title, m.app_name,
-         COALESCE(s.name, s.email) AS sender_name, g.name AS group_name,
+         COALESCE(s.name, s.email) AS sender_name, m.sender_user_id = d.user_id AS from_me, g.name AS group_name,
          r.id AS r_id, r.retry_seconds AS r_retry_seconds, r.expire_at AS r_expire_at, r.created_at AS r_created_at,
          r.last_sent_at AS r_last_sent_at, r.sent_count AS r_sent_count, r.acknowledged_at AS r_acknowledged_at,
          COALESCE(au.name, au.email) AS r_acknowledged_by_name, r.cancelled_at AS r_cancelled_at,
@@ -194,53 +197,77 @@ const NOT_EXPIRED = "(m.expires_at IS NULL OR m.expires_at > ?)";
 const PENDING_URGENT = `EXISTS (SELECT 1 FROM receipts pr WHERE pr.message_id = deliveries.message_id
   AND pr.acknowledged_at IS NULL AND pr.cancelled_at IS NULL AND pr.expired_at IS NULL AND pr.expire_at > ?)`;
 
+/** Unread messages in the feed. Binds: user ID, now. */
+const COUNT_UNREAD = `SELECT COUNT(*) AS n FROM deliveries d JOIN messages m ON m.id = d.message_id
+  WHERE d.user_id = ? AND d.deleted_at IS NULL AND d.read_at IS NULL AND ${NOT_EXPIRED}`;
+
+/** Archived messages, counted up to 101 (clients show "100+"). Binds: user ID, now. */
+const COUNT_ARCHIVED = `SELECT COUNT(*) AS n FROM (
+  SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
+  WHERE d.user_id = ? AND d.deleted_at IS NOT NULL AND ${NOT_EXPIRED} LIMIT 101)`;
+
+/**
+ * Urgent alerts still waiting for acknowledgement, however old, and even if the message's ttl
+ * has passed: the alarm is still going. Starts from the few waiting receipts rather than the
+ * user's history (CROSS JOIN fixes the order). Binds: user ID, now.
+ */
+const WAITING_URGENT = `${FEED_SELECT}
+  WHERE d.id IN (
+    SELECT wd.id FROM receipts wr CROSS JOIN deliveries wd ON wd.message_id = wr.message_id AND wd.user_id = ?
+    WHERE wr.acknowledged_at IS NULL AND wr.cancelled_at IS NULL AND wr.expired_at IS NULL AND wr.expire_at > ?
+      AND wd.deleted_at IS NULL)
+  ORDER BY d.created_at DESC, d.id DESC LIMIT 20`;
+
 api.get("/feed", async (c) => {
   const user = c.get("user");
+  const db = c.env.DB;
   const limit = Math.min(Math.max(Number(c.req.query("limit")) || 30, 1), 100);
   const unreadOnly = c.req.query("unread") === "1";
   const archived = c.req.query("archived") === "1";
   const cursor = c.req.query("cursor");
-  let [cTs, cId] = [Number.MAX_SAFE_INTEGER, "~"];
+  const after: (string | number)[] = [];
   if (cursor) {
     const [ts, id] = cursor.split("_");
-    [cTs, cId] = [Number(ts), id ?? "~"];
-    if (!Number.isFinite(cTs)) fail(400, "Bad cursor");
+    if (!Number.isFinite(Number(ts))) fail(400, "Bad cursor");
+    after.push(Number(ts), Number(ts), id ?? "~");
   }
   const now = Date.now();
-  const { results } = await c.env.DB.prepare(
-    `${FEED_SELECT}
-     WHERE d.user_id = ? AND d.deleted_at IS ${archived ? "NOT NULL" : "NULL"} AND ${NOT_EXPIRED}
-       ${unreadOnly ? "AND d.read_at IS NULL" : ""}
-       AND (d.created_at < ? OR (d.created_at = ? AND d.id < ?))
-     ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
-  )
-    .bind(user.id, now, cTs, cTs, cId, limit + 1)
-    .all<FeedRow>();
+  // The first cursor condition repeats part of the second so that SQLite can seek to it in the index.
+  const page = db
+    .prepare(
+      `${FEED_SELECT}
+       WHERE d.user_id = ? AND d.deleted_at IS ${archived ? "NOT NULL" : "NULL"} AND ${NOT_EXPIRED}
+         ${unreadOnly ? "AND d.read_at IS NULL" : ""}
+         ${cursor ? "AND d.created_at <= ? AND (d.created_at < ? OR d.id < ?)" : ""}
+       ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
+    )
+    .bind(user.id, now, ...after, limit + 1);
 
-  const counts = await c.env.DB.prepare(
-    `SELECT COALESCE(SUM(d.deleted_at IS NULL AND d.read_at IS NULL), 0) AS unread,
-            COALESCE(SUM(d.deleted_at IS NOT NULL), 0) AS archived
-     FROM deliveries d JOIN messages m ON m.id = d.message_id
-     WHERE d.user_id = ? AND ${NOT_EXPIRED}`,
-  )
-    .bind(user.id, now)
-    .first<{ unread: number; archived: number }>();
+  // The counts and waiting alerts are about the whole feed, so only its first page has them.
+  const extras = cursor
+    ? []
+    : [
+        db.prepare(COUNT_UNREAD).bind(user.id, now),
+        db.prepare(COUNT_ARCHIVED).bind(user.id, now),
+        ...(archived ? [] : [db.prepare(WAITING_URGENT).bind(user.id, now)]),
+      ];
+  const [rows, unread, archivedCount, urgent] = await db.batch([page, ...extras]);
+  const count = (r?: D1Result) => (r ? (r.results[0] as { n: number }).n : null);
 
-  const page = results.slice(0, limit);
-  const last = page.at(-1);
+  const results = rows.results as FeedRow[];
+  const items = results.slice(0, limit);
+  const last = items.at(-1);
   return c.json<FeedPage>({
-    items: page.map(toFeedItem),
+    items: items.map(toFeedItem),
     nextCursor: results.length > limit && last ? `${last.created_at}_${last.id}` : null,
-    unread: counts?.unread ?? 0,
-    archived: counts?.archived ?? 0,
+    unread: count(unread),
+    archived: count(archivedCount),
+    urgent: ((urgent?.results ?? []) as FeedRow[]).map(toFeedItem),
   });
 });
 
 api.get("/feed/count", async (c) => {
-  const row = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM deliveries d JOIN messages m ON m.id = d.message_id
-     WHERE d.user_id = ? AND d.deleted_at IS NULL AND d.read_at IS NULL AND ${NOT_EXPIRED}`,
-  )
+  const row = await c.env.DB.prepare(COUNT_UNREAD)
     .bind(c.get("user").id, Date.now())
     .first<{ n: number }>();
   return c.json({ unread: row?.n ?? 0 });
@@ -285,9 +312,16 @@ api.post("/feed/:id/unread", async (c) => {
   return c.json({ ok: true });
 });
 
+const readAllSchema = z.object({ before: z.number().optional() });
+
+/** Marks the whole feed read, or only messages up to `before`, so ones the user hasn't seen yet stay unread. */
 api.post("/feed/read-all", async (c) => {
-  await c.env.DB.prepare("UPDATE deliveries SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND deleted_at IS NULL")
-    .bind(Date.now(), c.get("user").id)
+  const { before } = parse(readAllSchema, await flexibleBody(c));
+  await c.env.DB.prepare(
+    `UPDATE deliveries SET read_at = ?
+     WHERE user_id = ? AND read_at IS NULL AND deleted_at IS NULL AND created_at <= ?`,
+  )
+    .bind(Date.now(), c.get("user").id, before ?? Number.MAX_SAFE_INTEGER)
     .run();
   return c.json({ ok: true });
 });
@@ -321,20 +355,32 @@ api.post("/feed/:id/restore", async (c) => {
   return c.json({ ok: true });
 });
 
-/** Archives every read message, except urgent alerts that are still repeating. */
+/**
+ * Archives every read message, except urgent alerts that are still repeating. They all get the
+ * same time, `at`, which restore-batch takes to undo it.
+ */
 async function archiveRead(c: Ctx) {
   const now = Date.now();
-  await c.env.DB.prepare(
+  const res = await c.env.DB.prepare(
     `UPDATE deliveries SET deleted_at = ?
      WHERE user_id = ? AND read_at IS NOT NULL AND deleted_at IS NULL AND NOT ${PENDING_URGENT}`,
   )
     .bind(now, c.get("user").id, now)
     .run();
-  return c.json({ ok: true });
+  return c.json({ ok: true, at: now, count: res.meta.changes });
 }
 
 api.post("/feed/archive-read", archiveRead);
 api.post("/feed/clear-read", archiveRead); // older clients
+
+/** Undoes one archive-read: puts back the messages archived at exactly `at`. */
+api.post("/feed/restore-batch", async (c) => {
+  const { at } = parse(z.object({ at: z.number() }), await jsonBody(c));
+  await c.env.DB.prepare("UPDATE deliveries SET deleted_at = NULL WHERE user_id = ? AND deleted_at = ?")
+    .bind(c.get("user").id, at)
+    .run();
+  return c.json({ ok: true });
+});
 
 api.post("/receipts/:id/ack", async (c) => {
   const ok = await acknowledgeReceipt(c.env, c.executionCtx as ExecutionContext, c.req.param("id"), c.get("user").id);

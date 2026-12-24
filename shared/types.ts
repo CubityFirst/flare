@@ -167,6 +167,8 @@ export interface FeedItem {
   urlTitle: string | null;
   appName: string | null;
   senderName: string | null;
+  /** True when you sent it yourself, from the web or with one of your API keys. */
+  fromMe: boolean;
   groupName: string | null;
   createdAt: number;
   readAt: number | null;
@@ -178,9 +180,15 @@ export interface FeedItem {
 export interface FeedPage {
   items: FeedItem[];
   nextCursor: string | null;
-  unread: number;
-  /** How many messages are in the archive. */
-  archived: number;
+  /** Unread messages in the whole feed. Null on later pages (with a cursor). */
+  unread: number | null;
+  /** How many messages are in the archive, counted up to 101: show "100+" above 100. Null on later pages. */
+  archived: number | null;
+  /**
+   * Every urgent alert still waiting for acknowledgement, newest first, at most 20. They may
+   * also be in `items`. Empty on later pages and in the archive.
+   */
+  urgent: FeedItem[];
 }
 
 /** Request body for sending a message (API key or session). */

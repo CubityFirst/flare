@@ -70,8 +70,11 @@ export const api = {
   unreadCount: () => get<{ unread: number }>("/api/feed/count"),
   markRead: (id: string) => post(`/api/feed/${id}/read`),
   markUnread: (id: string) => post(`/api/feed/${id}/unread`),
-  markAllRead: () => post("/api/feed/read-all"),
-  archiveRead: () => post("/api/feed/archive-read"),
+  /** Marks messages up to `before` (epoch ms) read. */
+  markAllRead: (before: number) => post("/api/feed/read-all", { before }),
+  archiveRead: () => post<{ ok: true; at: number; count: number }>("/api/feed/archive-read"),
+  /** Undoes archiveRead, given the `at` it returned. */
+  restoreBatch: (at: number) => post("/api/feed/restore-batch", { at }),
   archiveItem: (id: string) => post(`/api/feed/${id}/archive`),
   restoreItem: (id: string) => post(`/api/feed/${id}/restore`),
   deleteForever: (id: string) => del(`/api/feed/archive/${id}`),
