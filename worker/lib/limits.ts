@@ -103,6 +103,10 @@ export function insertReceiptStatement(
   );
 }
 
+/** Explains an urgent alert whose repeats couldn't be scheduled. */
+export const REPEATS_FAILED_WARNING =
+  "Sent once without repeating: Flare couldn't schedule the repeats. The alert was delivered and can still be acknowledged.";
+
 /** Explains an urgent alert that went out without repeating. */
 export const NOT_REPEATING_WARNING =
   `Sent once without repeating: too many urgent alerts are already repeating (at most ${MAX_REPEATING_PER_APP} per app, ` +

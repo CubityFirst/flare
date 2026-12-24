@@ -257,7 +257,7 @@ export function AppShell() {
   return (
     <SidebarProvider>
       <AppSidebar />
-      <SidebarInset>
+      <SidebarInset className="min-w-0">
         <div className="mx-auto w-full max-w-4xl px-4 pt-safe pb-24 sm:px-6 md:pb-10">
           <Outlet />
         </div>

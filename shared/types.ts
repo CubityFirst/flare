@@ -146,7 +146,7 @@ export interface Receipt {
   acknowledgedBy: string | null;
   lastSentAt: number | null;
   sentCount: number;
-  /** False when the alert went out once without repeating, because too many were already repeating. */
+  /** False once the alert is acknowledged, cancelled or expired, and for one that only went out once. */
   repeating: boolean;
   expired: boolean;
   expireAt: number;

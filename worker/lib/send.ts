@@ -1,11 +1,12 @@
-import { BUILTIN_SOUND_SLUGS } from "@shared/sounds";
+import { BUILTIN_SOUND_SLUGS, PUSHOVER_SOUNDS } from "@shared/sounds";
 import type { Priority, SendMessageResponse } from "@shared/types";
 import { z } from "zod";
 import { type AppRow, fail, parse, type UserRow } from "./context";
 import { randomId } from "./encoding";
-import { urgentStub } from "../durable/urgent";
 import { buildPushContent, pushToTargets } from "./push";
-import { insertReceiptStatement, NOT_REPEATING_WARNING } from "./limits";
+import { insertReceiptStatement, NOT_REPEATING_WARNING, REPEATS_FAILED_WARNING } from "./limits";
+import { startRepeats } from "./receipts";
+import { retry as withRetry, sleep } from "./retry";
 
 const intLike = z.union([z.number(), z.string().trim().regex(/^-?\d+$/).transform(Number)]);
 const boolLike = z.union([z.boolean(), z.enum(["1", "0", "true", "false", ""]).transform((v) => v === "1" || v === "true")]);
@@ -139,16 +140,31 @@ export async function resolveRecipients(env: Env, sender: UserRow, specs: string
   return out;
 }
 
-async function resolveSound(env: Env, sender: UserRow, slug: string | undefined | null) {
-  if (!slug) return { sound: null, soundUrl: null };
+async function findSound(env: Env, sender: UserRow, slug: string) {
   const s = slug.toLowerCase();
   if (BUILTIN_SOUND_SLUGS.has(s)) return { sound: s, soundUrl: null };
   const row = await env.DB.prepare("SELECT id FROM sounds WHERE user_id = ? AND slug = ?")
     .bind(sender.id, s)
     .first<{ id: string }>();
-  if (!row) fail(400, `Unknown sound: ${slug}`);
-  return { sound: s, soundUrl: `/api/sounds/${row.id}/file` };
+  return row && { sound: s, soundUrl: `/api/sounds/${row.id}/file` };
 }
+
+async function resolveSound(env: Env, sender: UserRow, app: AppRow | null, slug: string | undefined, pushover: boolean) {
+  const fallback = { sound: null, soundUrl: null };
+  const wanted = slug ?? app?.default_sound;
+  if (!wanted) return fallback;
+  const found = await findSound(env, sender, wanted);
+  if (found) return found;
+  if (!pushover) fail(400, `Unknown sound: ${wanted}`);
+  // Tools written for Pushover send its sound names, and sometimes ones from a Pushover account.
+  // The message matters more than its sound, so fall back rather than refuse it.
+  const name = wanted.toLowerCase();
+  if (Object.hasOwn(PUSHOVER_SOUNDS, name)) return { sound: PUSHOVER_SOUNDS[name], soundUrl: null };
+  return (slug && app?.default_sound && (await findSound(env, sender, app.default_sound))) || fallback;
+}
+
+/** How long the first push waits to learn whether the alert will repeat. */
+const PUSH_WAIT_MS = 1000;
 
 export async function sendMessage(
   env: Env,
@@ -156,6 +172,7 @@ export async function sendMessage(
   sender: UserRow,
   app: AppRow | null,
   rawInput: unknown,
+  { pushover = false } = {},
 ): Promise<SendMessageResponse> {
   const input = parse(sendSchema, rawInput);
   const priority = (input.priority ?? app?.default_priority ?? 0) as Priority;
@@ -163,7 +180,7 @@ export async function sendMessage(
   const recipients = await resolveRecipients(env, sender, specs);
   if (recipients.size === 0) fail(400, "No active recipients");
 
-  const { sound, soundUrl } = await resolveSound(env, sender, input.sound ?? app?.default_sound);
+  const { sound, soundUrl } = await resolveSound(env, sender, app, input.sound, pushover);
   const now = Date.now();
   const messageId = randomId();
   const isUrgent = priority === 2;
@@ -225,9 +242,14 @@ export async function sendMessage(
     );
   }
   const results = await env.DB.batch<{ retry_seconds: number }>(stmts);
-  const repeats = Boolean(receiptId && (results.at(-1)?.results[0]?.retry_seconds ?? 0) > 0);
+  const mayRepeat = Boolean(receiptId && (results.at(-1)?.results[0]?.retry_seconds ?? 0) > 0);
+  const starting = receiptId && mayRepeat ? startRepeats(env, receiptId, retry, expireAt) : null;
 
-  if (priority > -2 && targets.length) {
+  const push = async () => {
+    // Only an alert that repeats says so: the phone rings on its own when an expected repeat is
+    // missing, and must not for one that was only ever going to be sent once. Scheduling is
+    // normally instant; if it isn't, the alert goes out now and the first repeat says it.
+    const repeats = starting !== null && (await Promise.race([starting, sleep(PUSH_WAIT_MS).then(() => false)]));
     const content = buildPushContent({
       id: messageId,
       title: input.title ?? null,
@@ -239,29 +261,32 @@ export async function sendMessage(
       url: input.url ?? null,
       appName: app?.name ?? null,
       receipt: receiptId,
-      // Only an alert that repeats says so: the phone rings on its own when an expected repeat is
-      // missing, and must not for one that was only ever going to be sent once.
       ...(repeats ? { retrySeconds: retry, expireAt } : {}),
     });
-    ctx.waitUntil(
-      pushToTargets(env, targets, content, {
-        // A repeating alert is re-sent soon anyway; one that won't repeat should wait for an
-        // offline phone until the alert expires.
-        ttl: isUrgent ? (repeats ? Math.min(retry * 2, 3600) : Math.ceil((expireAt - now) / 1000)) : input.ttl,
-        topic: receiptId ?? undefined,
-      }).catch((e) => console.error("push fan-out failed", e)),
+    await pushToTargets(env, targets, content, {
+      // A repeating alert is re-sent soon anyway; one that won't repeat should wait for an
+      // offline phone until the alert expires.
+      ttl: isUrgent ? (repeats ? Math.min(retry * 2, 3600) : Math.ceil((expireAt - now) / 1000)) : input.ttl,
+      topic: receiptId ?? undefined,
+    });
+  };
+  if (priority > -2 && targets.length) ctx.waitUntil(push().catch((e) => console.error("push fan-out failed", e)));
+
+  // The message is stored and on its way by now, so failing here must not look like a failed
+  // send: the caller would send it again.
+  const failedToRepeat = starting !== null && !(await starting);
+  if (failedToRepeat) {
+    // The receipt then says it isn't repeating, and a timer that did start after all stops itself.
+    await withRetry(() => env.DB.prepare("UPDATE receipts SET retry_seconds = 0 WHERE id = ?").bind(receiptId).run()).catch(
+      (e) => console.error("marking a receipt as not repeating failed", e),
     );
   }
-
-  if (receiptId && repeats) {
-    const stub = urgentStub(env, receiptId);
-    await stub.start(receiptId, retry, expireAt);
-  }
+  const warning = failedToRepeat ? REPEATS_FAILED_WARNING : receiptId && targets.length && !mayRepeat ? NOT_REPEATING_WARNING : null;
 
   return {
     id: messageId,
     recipients: recipients.size,
     ...(receiptId ? { receipt: receiptId } : {}),
-    ...(receiptId && targets.length && !repeats ? { warning: NOT_REPEATING_WARNING } : {}),
+    ...(warning ? { warning } : {}),
   };
 }

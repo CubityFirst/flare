@@ -9,28 +9,35 @@ import {
   MAX_REPEATING_PER_RECIPIENT,
   MAX_REPEATING_PER_SENDER,
 } from "@shared/limits";
+import { BUILTIN_SOUNDS, PUSHOVER_SOUNDS } from "@shared/sounds";
 
 const PARAMS: [string, string, string][] = [
   ["message", "string, required", "The body, up to 4096 characters."],
-  ["title", "string", "Defaults to the app name."],
-  ["to", "string or string[]", 'Recipients: "me" (default), "group:<slug>", or "user:<email>" for someone you share a group with. Comma-separated strings work too.'],
+  ["title", "string", "Up to 250 characters. Defaults to the app name."],
+  ["to", "string or string[]", 'Recipients: "me" (default), "group:<slug>", or "user:<email>" for someone you share a group with. Comma-separated strings work too. At most 20.'],
   ["priority", "-2 to 2", "-2 feed only, -1 quiet, 0 normal, 1 high (stays on screen), 2 urgent (repeats until acknowledged)."],
   ["sound", "string", "A built-in sound or one of your uploaded sounds, by slug."],
-  ["url", "string", "A link shown with the message."],
-  ["url_title", "string", "Text for the link."],
+  ["url", "string", "An http or https link shown with the message, up to 1024 characters."],
+  ["url_title", "string", "Text for the link, up to 100 characters."],
   ["html", "boolean", "Allow <b>, <i>, <u>, <a href> and <font color> in the message."],
-  ["ttl", "seconds", "Remove the message from feeds after this long."],
+  ["ttl", "seconds", "Remove the message from feeds after this long, up to a year."],
   ["retry", "seconds, ≥ 30", "Urgent only. How often to repeat. Default 60."],
-  ["expire", "seconds, ≤ 10800", "Urgent only. When to stop repeating. Default 3600."],
+  ["expire", "seconds, 30 to 10800", "Urgent only. When to stop repeating. Default 3600."],
   ["callback", "https URL", "Urgent only. Gets a POST when someone acknowledges the alert."],
 ];
+
+/** Flare's sounds with the Pushover names that play them. */
+const SOUND_NAMES = BUILTIN_SOUNDS.map(({ slug }): [string, string[]] => {
+  const same = ["siren", "none"].includes(slug) ? [slug] : [];
+  return [slug, [...same, ...Object.keys(PUSHOVER_SOUNDS).filter((name) => PUSHOVER_SOUNDS[name] === slug)]];
+});
 
 export function DocsPage() {
   const origin = window.location.origin;
   return (
     <>
       <PageHeader title="API docs" description="Send notifications from anything that can make an HTTP request." />
-      <div className="space-y-8 text-sm">
+      <div className="space-y-8 text-sm [&_p]:wrap-anywhere">
         <section className="space-y-3">
           <h2 className="text-lg font-semibold">Authentication</h2>
           <p className="text-muted-foreground">
@@ -41,8 +48,7 @@ export function DocsPage() {
             page and use its key as a bearer token. You can also pass it
             as an <code>X-API-Key</code> header or a <code>token</code> field in the body. Keys in the URL (<code>?token=</code>) are
             refused, because URLs end up in logs, except on the Pushover-compatible <code>GET</code> endpoints, which have no other
-            way to send one. Send requests are limited to 64 KB, or 8 MB on the Pushover endpoint, where clients may attach an
-            image (Flare ignores attachments).
+            way to send one.
           </p>
         </section>
 
@@ -165,10 +171,15 @@ curl -X POST ${origin}/api/v1/receipts/$RECEIPT/cancel -H "Authorization: Bearer
             get a <code>429</code> until the minute is up. Checking and cancelling receipts don't count.
           </p>
           <p className="text-muted-foreground">
+            A send request can be up to 64 KB, or 8 MB on the Pushover endpoint, where tools may attach an image (Flare ignores
+            attachments). Larger ones get a <code>413</code>. Notifications show about the first 1500 characters of a long
+            message, and the feed keeps all of it.
+          </p>
+          <p className="text-muted-foreground">
             Urgent alerts only repeat while there are fewer than {MAX_REPEATING_PER_APP} repeating alerts from the same app,{" "}
             {MAX_REPEATING_PER_SENDER} from you in total, and {MAX_REPEATING_PER_RECIPIENT} from you to any one recipient. Past
             that, a new urgent alert is still delivered and can be acknowledged, but it doesn't repeat, and the response
-            includes a <code>warning</code> saying why.
+            includes a <code>warning</code> saying why. Acknowledging, cancelling or expiring an alert makes room for another.
           </p>
         </section>
 
@@ -185,6 +196,41 @@ curl -X POST ${origin}/api/v1/receipts/$RECEIPT/cancel -H "Authorization: Bearer
   --form-string "user=me" \\
   --form-string "message=hello world"`}
           />
+          <p className="text-muted-foreground">
+            Receipts for urgent messages and the list of sounds work like Pushover's too:
+          </p>
+          <CodeBlock
+            code={`# Check an urgent alert
+curl "${origin}/1/receipts/$RECEIPT.json?token=$FLARE_KEY"
+
+# Stop repeating
+curl ${origin}/1/receipts/$RECEIPT/cancel.json -d token=$FLARE_KEY
+
+# List Flare's built-in sounds
+curl "${origin}/1/sounds.json?token=$FLARE_KEY"`}
+          />
+          <p className="text-muted-foreground">
+            Pushover's sound names play the closest Flare sound, unless you've uploaded a sound with that name. On this endpoint,
+            a sound Flare doesn't know plays the app's default sound instead of refusing the message.
+          </p>
+          <div className="rounded-xl border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Flare plays</TableHead>
+                  <TableHead>For these Pushover sounds</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {SOUND_NAMES.map(([slug, names]) => (
+                  <TableRow key={slug} className="*:align-top">
+                    <TableCell className="font-mono text-xs">{slug}</TableCell>
+                    <TableCell className="font-mono text-xs whitespace-normal">{names.join(", ")}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
         </section>
       </div>
     </>
