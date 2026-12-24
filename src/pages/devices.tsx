@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellOff, BellRing, Laptop, MoreHorizontal, Pencil, Share, Smartphone, SquarePlus, Trash2, TriangleAlert } from "lucide-react";
+import { BellOff, BellRing, Laptop, MoreHorizontal, Pause, Pencil, Share, Smartphone, SquarePlus, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { Device } from "@shared/types";
@@ -55,6 +55,7 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
   const qc = useQueryClient();
   const registered = endpoint ? devices.find((d) => d.endpoint === endpoint) : undefined;
   const active = Boolean(endpoint && registered);
+  const paused = active && !registered?.enabled;
 
   const enable = useMutation({
     mutationFn: () => enablePush(vapidPublicKey, name.trim() || defaultDeviceName()),
@@ -80,11 +81,26 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
     },
   });
 
-  const test = useMutation({
-    mutationFn: () => api.send({ message: "If you can see this, notifications work on this device. 🎉", title: "Test notification", to: "me" }),
+  const resume = useMutation({
+    mutationFn: () => api.updateDevice(registered!.id, { enabled: true }),
     onSuccess: () => {
-      toast.success("Test sent. It should arrive in a few seconds.");
+      toast.success("Notifications resumed on this device");
+      onChange();
+    },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+
+  // Goes to every device that isn't paused, and into the feed, so the text has to be true there too.
+  const test = useMutation({
+    mutationFn: () =>
+      api.send({ message: "If this popped up as a notification, that device is set up correctly.", title: "Test notification", to: "me" }),
+    onSuccess: () => {
+      toast.success("Test sent to all your devices that aren't paused", {
+        description: "If nothing pops up here within a minute, check that your browser and system allow notifications from Flare.",
+      });
       void qc.invalidateQueries({ queryKey: ["feed"] });
+      // By then the push service has usually answered, so a delivery error shows in the list below.
+      setTimeout(onChange, 5000);
     },
     onError: (e) => toast.error(errorMessage(e)),
   });
@@ -95,18 +111,28 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          {active ? <BellRing className="size-5 text-primary" /> : <BellOff className="size-5 text-muted-foreground" />}
+          {paused ? (
+            <Pause className="size-5 text-muted-foreground" />
+          ) : active ? (
+            <BellRing className="size-5 text-primary" />
+          ) : (
+            <BellOff className="size-5 text-muted-foreground" />
+          )}
           This device
-          {active && <Badge variant="secondary">Receiving notifications</Badge>}
+          {active && support.state !== "denied" && (
+            <Badge variant={paused ? "outline" : "secondary"}>{paused ? "Paused" : "Notifications on"}</Badge>
+          )}
         </CardTitle>
         <CardDescription>
           {support.state === "unsupported"
             ? support.reason
             : support.state === "denied"
               ? "Notifications are blocked for this site. Allow them in your browser or system settings, then reload."
-              : active
-                ? "Push notifications are delivered here even when Flare is closed."
-                : "Turn on push notifications to get alerts here even when Flare is closed."}
+              : paused
+                ? "Nothing pops up on this device until you resume. Messages still arrive in your feed."
+                : active
+                  ? "Alerts are sent here even when Flare is closed."
+                  : "Turn on push notifications to get alerts here even when Flare is closed."}
         </CardDescription>
       </CardHeader>
       {support.state !== "unsupported" && support.state !== "denied" && !active && (
@@ -127,9 +153,15 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
           </Button>
         ) : (
           <>
-            <Button onClick={() => test.mutate()} disabled={test.isPending}>
-              Send test notification
-            </Button>
+            {paused ? (
+              <Button onClick={() => resume.mutate()} disabled={resume.isPending}>
+                <BellRing /> Resume notifications
+              </Button>
+            ) : (
+              <Button onClick={() => test.mutate()} disabled={test.isPending}>
+                Send test notification
+              </Button>
+            )}
             <Button variant="outline" onClick={() => disable.mutate()} disabled={disable.isPending}>
               Turn off on this device
             </Button>
@@ -188,6 +220,7 @@ export function DevicesPage() {
   const toggle = useMutation({
     mutationFn: (d: Device) => api.updateDevice(d.id, { enabled: !d.enabled }),
     onSuccess: refresh,
+    onError: (e) => toast.error(errorMessage(e)),
   });
   const remove = useMutation({ mutationFn: (d: Device) => api.deleteDevice(d.id), onSuccess: refresh });
 

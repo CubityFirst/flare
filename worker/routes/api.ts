@@ -421,6 +421,7 @@ const PUSH_HOSTS = [
 
 const webPushDeviceSchema = z.object({
   name: z.string().trim().min(1).max(80),
+  enable: z.boolean().optional(),
   subscription: z.object({
     endpoint: z
       .string()
@@ -437,6 +438,7 @@ const webPushDeviceSchema = z.object({
 /** The Android app registers its Firebase Cloud Messaging token. */
 const fcmDeviceSchema = z.object({
   name: z.string().trim().min(1).max(80),
+  enable: z.boolean().optional(),
   fcm: z.object({ token: z.string().regex(/^[A-Za-z0-9_:\-]{100,4096}$/, "Invalid FCM token") }),
 });
 
@@ -483,14 +485,20 @@ api.post("/devices", async (c) => {
     "fcm" in input
       ? (["fcm", input.fcm.token, "", ""] as const)
       : (["webpush", input.subscription.endpoint, input.subscription.keys.p256dh, input.subscription.keys.auth] as const);
-  // Re-subscribing the same browser or phone (or signing in as someone else on it) takes over the endpoint.
+  // Apps re-register on their own (at launch, or when their push token changes), so doing it again
+  // keeps the name and paused state the user chose, unless they asked to turn notifications on.
+  // Signing in as someone else on the same browser or phone takes over the endpoint and resets both.
+  const keep = "devices.user_id = excluded.user_id AND NOT ?";
+  const enable = Number(input.enable ?? false);
   await c.env.DB.prepare(
     `INSERT INTO devices (id, user_id, name, kind, endpoint, p256dh, auth, user_agent, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, name = excluded.name, kind = excluded.kind,
-       p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent, enabled = 1, last_error = NULL`,
+     ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, kind = excluded.kind,
+       name = CASE WHEN ${keep} THEN devices.name ELSE excluded.name END,
+       enabled = CASE WHEN ${keep} THEN devices.enabled ELSE 1 END,
+       p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent, last_error = NULL`,
   )
-    .bind(randomId(), user.id, input.name, kind, endpoint, p256dh, authKey, ua, now)
+    .bind(randomId(), user.id, input.name, kind, endpoint, p256dh, authKey, ua, now, enable, enable)
     .run();
   const row = await c.env.DB.prepare("SELECT * FROM devices WHERE endpoint = ?").bind(endpoint).first<DeviceRow>();
   return c.json(toDevice(row!), 201);
@@ -1005,40 +1013,47 @@ api.patch("/groups/:id/members/:userId", async (c) => {
   }
   if (input.role) {
     const g = await loadGroup(c, c.req.param("id"), "owner");
-    if (input.role === "member") await assertAnotherOwner(c, g.id, targetId);
-    await c.env.DB.prepare("UPDATE group_members SET role = ? WHERE group_id = ? AND user_id = ?")
-      .bind(input.role, g.id, targetId)
-      .run();
+    if (input.role === "owner") {
+      await c.env.DB.prepare("UPDATE group_members SET role = 'owner' WHERE group_id = ? AND user_id = ?")
+        .bind(g.id, targetId)
+        .run();
+    } else {
+      await c.env.DB.prepare(`UPDATE group_members SET role = 'member' WHERE group_id = ? AND user_id = ? AND ${NOT_LAST_OWNER}`)
+        .bind(g.id, targetId)
+        .run();
+      await assertNotOwner(c, g.id, targetId);
+    }
   }
   return c.json({ ok: true });
 });
 
-async function assertAnotherOwner(c: Ctx, groupId: string, leavingUserId: string) {
-  const row = await c.env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM group_members WHERE group_id = ? AND role = 'owner' AND user_id != ?",
-  )
-    .bind(groupId, leavingUserId)
-    .first<{ n: number }>();
-  const isOwner = await c.env.DB.prepare(
-    "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
-  )
-    .bind(groupId, leavingUserId)
+/**
+ * True for a group_members row unless it's the group's only owner. It's part of the statement
+ * that removes or demotes them, so two owners leaving at the same moment can't both get through.
+ */
+const NOT_LAST_OWNER = `(role != 'owner' OR EXISTS (SELECT 1 FROM group_members o
+  WHERE o.group_id = group_members.group_id AND o.role = 'owner' AND o.user_id != group_members.user_id))`;
+
+/** Someone still an owner after being removed or demoted was the last one (see NOT_LAST_OWNER). */
+async function assertNotOwner(c: Ctx, groupId: string, userId: string) {
+  const owner = await c.env.DB.prepare("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'")
+    .bind(groupId, userId)
     .first();
-  if (isOwner && !row?.n) fail(400, "A group needs at least one owner. Promote someone else first, or delete the group.");
+  if (owner) fail(400, "A group needs at least one owner. Make someone else an owner first, or delete the group.");
 }
 
 api.delete("/groups/:id/members/:userId", async (c) => {
   const user = c.get("user");
   const targetId = c.req.param("userId");
   const g = await loadGroup(c, c.req.param("id"), targetId === user.id ? "member" : "owner");
-  await assertAnotherOwner(c, g.id, targetId);
   await c.env.DB.batch([
-    c.env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(g.id, targetId),
+    c.env.DB.prepare(`DELETE FROM group_members WHERE group_id = ? AND user_id = ? AND ${NOT_LAST_OWNER}`).bind(g.id, targetId),
     // An invitation renewed while they were joining mustn't let them back in without a new one.
     c.env.DB.prepare(
       "DELETE FROM group_invites WHERE group_id = ? AND email = (SELECT email FROM users WHERE id = ?)",
     ).bind(g.id, targetId),
   ]);
+  await assertNotOwner(c, g.id, targetId);
   return c.json({ ok: true });
 });
 
@@ -1047,6 +1062,22 @@ api.delete("/groups/:id/members/:userId", async (c) => {
 
 const MAX_SOUND_BYTES = 1024 * 1024;
 const SOUND_TYPES = ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave", "audio/ogg", "audio/webm", "audio/aac", "audio/mp4", "audio/x-m4a"];
+
+/**
+ * Whether a file starts like one of the formats above. The declared type comes from the file's
+ * name, so without this a renamed or damaged file is accepted and the alert is then silent.
+ */
+function looksLikeAudio(b: Uint8Array): boolean {
+  const ascii = (at: number, s: string) => [...s].every((ch, i) => b[at + i] === ch.charCodeAt(0));
+  if (ascii(0, "RIFF") && ascii(8, "WAVE")) return true;
+  if (ascii(0, "OggS") || ascii(0, "ID3") || ascii(4, "ftyp")) return true; // Ogg, tagged MP3, M4A
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return true; // WebM
+  // MP3 and AAC frames start with 11 or 12 set bits. Bits 1-2 of the second byte are the layer:
+  // 0 for AAC, 1 or 2 for MP3 (layers III and II). 3 is also what a UTF-16 text file looks like.
+  if (b[0] !== 0xff || b.length < 4) return false;
+  const layer = (b[1] >> 1) & 3;
+  return (b[1] & 0xf6) === 0xf0 || ((b[1] & 0xe0) === 0xe0 && (layer === 1 || layer === 2) && b[2] >> 4 !== 15);
+}
 
 interface SoundRow {
   id: string;
@@ -1088,9 +1119,14 @@ api.post("/sounds", async (c) => {
   const form = Object.fromEntries((await parseForm(c, body)).entries());
   const file = form.file;
   if (!(file instanceof File)) fail(400, "file is required");
+  if (file.size === 0) fail(400, "That file is empty");
   if (file.size > MAX_SOUND_BYTES) fail(400, "Sounds must be 1 MB or smaller");
   const type = file.type || "application/octet-stream";
   if (!SOUND_TYPES.includes(type)) fail(400, `Unsupported audio type: ${type}. Use MP3, WAV, OGG, AAC or M4A.`);
+  const data = await file.arrayBuffer();
+  if (!looksLikeAudio(new Uint8Array(data))) {
+    fail(400, "That file isn't a sound Flare can play. It may be damaged, or not really audio. Use MP3, WAV, OGG, AAC or M4A.");
+  }
   const name = String(form.name || file.name.replace(/\.[^.]+$/, "")).trim().slice(0, 60);
   const slug = name
     .toLowerCase()
@@ -1105,7 +1141,7 @@ api.post("/sounds", async (c) => {
 
   const id = randomId();
   const r2Key = `sounds/${user.id}/${id}`;
-  await c.env.SOUNDS.put(r2Key, await file.arrayBuffer(), { httpMetadata: { contentType: type } });
+  await c.env.SOUNDS.put(r2Key, data, { httpMetadata: { contentType: type } });
   try {
     await c.env.DB.prepare(
       "INSERT INTO sounds (id, user_id, slug, name, r2_key, content_type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

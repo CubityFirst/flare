@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check } from "lucide-react";
+import { useState } from "react";
 import { Navigate } from "react-router";
 import { toast } from "sonner";
 import type { User } from "@shared/types";
+import { Confirm } from "@/components/confirm";
 import { PageHeader } from "@/components/page";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +13,48 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useMe } from "@/hooks/use-me";
 import { type AdminUser, api, errorMessage } from "@/lib/api";
 import { initials, timeAgo } from "@/lib/format";
+
+/** Changes whether someone can use Flare. Taking access away asks first; giving it back doesn't. */
+function StatusSelect({ user, disabled, onChange }: { user: AdminUser; disabled: boolean; onChange: (s: User["status"]) => void }) {
+  const [asking, setAsking] = useState<"pending" | "disabled">("disabled");
+  const [open, setOpen] = useState(false);
+  const name = user.name ?? user.email ?? "this user";
+  return (
+    <>
+      <Select
+        value={user.status}
+        disabled={disabled}
+        onValueChange={(status) => {
+          if (status === "disabled" || (status === "pending" && user.status === "active")) {
+            setAsking(status);
+            setOpen(true);
+          } else onChange(status as User["status"]);
+        }}
+      >
+        <SelectTrigger size="sm" className="ml-auto w-28 max-sm:data-[size=sm]:h-10" aria-label={`Status for ${name}`}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="active">Active</SelectItem>
+          <SelectItem value="pending">Pending</SelectItem>
+          <SelectItem value="disabled">Disabled</SelectItem>
+        </SelectContent>
+      </Select>
+      <Confirm
+        open={open}
+        onOpenChange={setOpen}
+        title={asking === "disabled" ? `Disable ${name}?` : `Put ${name} back to pending?`}
+        description={
+          asking === "disabled"
+            ? "They're signed out everywhere, stop getting messages, and their API keys stop working. You can make them active again later."
+            : "They can't use Flare, stop getting messages, and their API keys stop working until an admin approves them again."
+        }
+        confirmLabel={asking === "disabled" ? "Disable" : "Make pending"}
+        onConfirm={() => onChange(asking)}
+      />
+    </>
+  );
+}
 
 export function AdminPage() {
   const { user: me } = useMe();
@@ -48,20 +92,7 @@ export function AdminPage() {
         </Button>
       ) : (
         <>
-          <Select
-            value={u.status}
-            onValueChange={(status) => update.mutate({ id: u.id, status: status as User["status"] })}
-            disabled={u.id === me.id}
-          >
-            <SelectTrigger size="sm" className="ml-auto w-28" aria-label={`Status for ${u.name ?? u.email}`}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="active">Active</SelectItem>
-              <SelectItem value="pending">Pending</SelectItem>
-              <SelectItem value="disabled">Disabled</SelectItem>
-            </SelectContent>
-          </Select>
+          <StatusSelect user={u} disabled={u.id === me.id} onChange={(status) => update.mutate({ id: u.id, status })} />
           {u.role === "admin" && (
             <Badge variant="secondary" title="Granted by the identity provider's admin role">
               Admin

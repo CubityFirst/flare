@@ -18,6 +18,63 @@ import { useMe } from "@/hooks/use-me";
 import { api, errorMessage } from "@/lib/api";
 import { initials, timeAgo } from "@/lib/format";
 
+function MemberActions({
+  member,
+  groupName,
+  onSetRole,
+  onRemove,
+}: {
+  member: GroupMember;
+  groupName: string;
+  onSetRole: (role: "owner" | "member") => void;
+  onRemove: () => void;
+}) {
+  const [confirming, setConfirming] = useState<"role" | "remove" | null>(null);
+  const close = (open: boolean) => !open && setConfirming(null);
+  const name = member.name ?? member.email ?? "this person";
+  const isOwner = member.role === "owner";
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon-sm" aria-label={`Actions for ${name}`}>
+            <MoreHorizontal />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-auto max-w-64">
+          <DropdownMenuItem onSelect={() => setConfirming("role")}>
+            <Crown /> {isOwner ? "Take away owner role" : "Make owner"}
+          </DropdownMenuItem>
+          <DropdownMenuItem variant="destructive" onSelect={() => setConfirming("remove")}>
+            <Trash2 /> <span className="min-w-0 wrap-anywhere">Remove {name} from group</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <Confirm
+        open={confirming === "role"}
+        onOpenChange={close}
+        title={isOwner ? `Take away ${name}'s owner role?` : `Make ${name} an owner?`}
+        description={
+          isOwner
+            ? "They stay in the group and keep getting its notifications, but can no longer manage it."
+            : "Owners can invite and remove people, change who is an owner, and delete the group."
+        }
+        confirmLabel={isOwner ? "Take away" : "Make owner"}
+        destructive={isOwner}
+        onConfirm={() => onSetRole(isOwner ? "member" : "owner")}
+      />
+      <Confirm
+        open={confirming === "remove"}
+        onOpenChange={close}
+        title={`Remove ${name}?`}
+        description={`They'll stop getting notifications from ${groupName}. To rejoin, they'll need a new invitation.`}
+        confirmLabel="Remove"
+        onConfirm={onRemove}
+      />
+    </>
+  );
+}
+
 export function GroupDetailPage() {
   const { id = "" } = useParams();
   const { user } = useMe();
@@ -36,8 +93,11 @@ export function GroupDetailPage() {
     mutationFn: () => api.invite(id, email),
     onSuccess: (inv) => {
       setEmail("");
-      toast.success(`Invitation sent to ${inv.email}`, {
-        description: "They'll see it on their Groups page once they sign in to Flare with that address.",
+      // The same words every time, and true every time: an earlier decline still stands, and
+      // owners aren't told about it (see migration 0005).
+      toast.success(`Invitation open for ${inv.email}`, {
+        description:
+          "It lasts 30 days. They can accept it on their Groups page if that's their verified sign-in email and they haven't already declined.",
       });
       refresh();
     },
@@ -75,27 +135,6 @@ export function GroupDetailPage() {
   const members = g.members ?? [];
   const invites = g.invites ?? [];
 
-  const memberActions = (m: GroupMember) => {
-    if (!canManage || m.userId === user.id) return null;
-    return (
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon-sm" aria-label="Member actions">
-            <MoreHorizontal />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-auto max-w-64">
-          <DropdownMenuItem onSelect={() => setRole.mutate({ userId: m.userId, role: m.role === "owner" ? "member" : "owner" })}>
-            <Crown /> {m.role === "owner" ? "Make member" : "Make owner"}
-          </DropdownMenuItem>
-          <DropdownMenuItem variant="destructive" onSelect={() => removeMember.mutate(m.userId)}>
-            <Trash2 /> <span className="min-w-0 wrap-break-word">Remove {m.name ?? m.email} from group</span>
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    );
-  };
-
   return (
     <>
       <Button variant="ghost" size="sm" asChild className="mt-4 -ml-2">
@@ -119,13 +158,15 @@ export function GroupDetailPage() {
             <CardHeader>
               <CardTitle className="text-base">Your notifications</CardTitle>
               <CardDescription>
-                Muted groups still show up in your feed, but don't buzz your devices. Messages sent straight to you by
-                someone you only share muted groups with are muted too, unless they're an admin.
+                While muted, messages to this group still arrive in your feed, but nothing pops up on your devices, not even
+                for urgent alerts. The same goes for direct messages from people you only share muted groups with, unless
+                they're an admin.
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-wrap items-center justify-between gap-4">
               <label className="flex items-center gap-2 text-sm">
-                <Switch checked={g.muted} onCheckedChange={(v) => mute.mutate(v)} /> Mute this group
+                <Switch checked={g.muted} onCheckedChange={(v) => mute.mutate(v)} /> Mute this group on
+                all my devices
               </label>
               <Confirm
                 title={`Leave ${g.name}?`}
@@ -182,8 +223,15 @@ export function GroupDetailPage() {
                   </p>
                 </div>
                 {m.role === "owner" && <Badge variant="secondary">Owner</Badge>}
-                {m.muted && <Badge variant="outline">Muted</Badge>}
-                {memberActions(m)}
+                {m.muted && <Badge variant="outline">Notifications off</Badge>}
+                {canManage && m.userId !== user.id && (
+                  <MemberActions
+                    member={m}
+                    groupName={g.name}
+                    onSetRole={(role) => setRole.mutate({ userId: m.userId, role })}
+                    onRemove={() => removeMember.mutate(m.userId)}
+                  />
+                )}
               </li>
             ))}
           </ul>
@@ -207,7 +255,7 @@ export function GroupDetailPage() {
                       {inv.invitedBy ? ` by ${inv.invitedBy}` : ""} · not joined yet
                     </p>
                   </div>
-                  {inv.role === "owner" && <Badge variant="secondary">Owner</Badge>}
+                  {inv.role === "owner" && <Badge variant="secondary">As owner</Badge>}
                   <Button
                     variant="ghost"
                     size="icon-sm"
