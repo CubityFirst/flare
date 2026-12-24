@@ -10,6 +10,8 @@ export type FlarePushEvents = {
 export interface PushStatus {
   notificationsEnabled: boolean;
   urgentChannelEnabled: boolean;
+  /** The channel for normal messages isn't switched off in Android's settings. */
+  messagesChannelEnabled: boolean;
   /** Do Not Disturb access, so urgent alerts can break through DND. */
   dndAccess: boolean;
   /** Urgent alerts may open full screen (Android 14+ asks for this). */
@@ -27,6 +29,9 @@ declare class FlarePushModule extends NativeModule<FlarePushEvents> {
   getSession(): { baseUrl: string | null; token: string | null; deviceName: string | null };
   isFirebaseAvailable(): boolean;
   getFcmToken(): Promise<string | null>;
+  /** The token Flare last accepted for this phone, which may be older than the current one. */
+  getRegisteredToken(): string | null;
+  setRegisteredToken(token: string | null): void;
   getStatus(): PushStatus;
   setOverrideVolume(enabled: boolean): void;
   openSettings(which: SettingsScreen): void;

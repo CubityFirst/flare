@@ -1,12 +1,14 @@
 import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
 import { Stack, useRouter } from "expo-router";
-import { useMemo } from "react";
-import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, View } from "react-native";
+import { useMemo, useState } from "react";
+import { ActivityIndicator, RefreshControl, StyleSheet, Text, View } from "react-native";
 import Animated, { LinearTransition } from "react-native-reanimated";
 import type { FeedItem } from "../../../shared/types";
 import { FeedRow, FeedSeparator } from "../components/feed-row";
 import { DELETE_RED, SwipeRow } from "../components/swipe-row";
-import { Button, Centered } from "../components/ui";
+import { Button, Centered, IconButton, RefreshNotice } from "../components/ui";
+import { confirm } from "../lib/dialogs";
+import { countLabel } from "../lib/feed";
 import { useArchive, useFeedActions } from "../lib/queries";
 import { useColors } from "../lib/theme";
 
@@ -16,48 +18,35 @@ export default function ArchiveScreen() {
   const archive = useArchive();
   const { restore, deleteForever, emptyArchive } = useFeedActions();
   const items = useMemo(() => archive.data?.pages.flatMap((p) => p.items) ?? [], [archive.data]);
+  const [pulling, setPulling] = useState(false);
   const total = archive.data?.pages[0]?.archived ?? 0;
 
   function confirmDelete(item: FeedItem) {
-    Alert.alert("Delete this message for good?", "It's removed from your archive and can't be brought back.", [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete",
-        style: "destructive",
-        onPress: () => deleteForever.mutate(item.id),
-      },
-    ]);
+    confirm("Delete this message for good?", "It's removed from your archive and can't be brought back.", "Delete", () =>
+      deleteForever.mutate(item.id),
+    );
   }
 
   const header = (
     <Stack.Screen
       options={{
-        title: total ? `Archive (${total})` : "Archive",
+        title: total ? `Archive (${countLabel(total)})` : "Archive",
         headerRight: () =>
           total > 0 ? (
-            <Pressable
-              accessibilityLabel="Empty archive"
-              hitSlop={12}
-              style={{ padding: 4 }}
+            <IconButton
+              icon="delete-sweep-outline"
+              label="Empty archive"
               onPress={() =>
-                Alert.alert("Empty the archive?", "Every archived message is deleted for good.", [
-                  { text: "Cancel", style: "cancel" },
-                  {
-                    text: "Delete all",
-                    style: "destructive",
-                    onPress: () => emptyArchive.mutate(),
-                  },
-                ])
+                confirm("Empty the archive?", "Every archived message is deleted for good.", "Delete all", () => emptyArchive.mutate())
               }
-            >
-              <MaterialCommunityIcons name="delete-sweep-outline" size={24} color={c.text} />
-            </Pressable>
+            />
           ) : null,
       }}
     />
   );
 
-  if (archive.isPending) {
+  // Between attempts the query goes back to "pending"; keep the explanation up rather than flicker.
+  if (archive.isPending && archive.errorUpdateCount === 0) {
     return (
       <Centered>
         {header}
@@ -65,12 +54,12 @@ export default function ArchiveScreen() {
       </Centered>
     );
   }
-  if (archive.error) {
+  if (!archive.data) {
     return (
       <Centered>
         {header}
         <Text style={[styles.emptyTitle, { color: c.text }]}>Can't load the archive</Text>
-        <Text style={[styles.emptyText, { color: c.muted }]}>{archive.error.message}</Text>
+        <Text style={[styles.emptyText, { color: c.muted }]}>{archive.error?.message ?? "Trying again…"}</Text>
         <Button title="Try again" variant="secondary" onPress={() => archive.refetch()} />
       </Centered>
     );
@@ -79,6 +68,9 @@ export default function ArchiveScreen() {
   return (
     <>
       {header}
+      {archive.error ? (
+        <RefreshNotice message={archive.error.message} busy={archive.isFetching} onRetry={() => void archive.refetch()} />
+      ) : null}
       <Animated.FlatList
         data={items}
         keyExtractor={(i) => i.id}
@@ -100,8 +92,11 @@ export default function ArchiveScreen() {
         ItemSeparatorComponent={FeedSeparator}
         refreshControl={
           <RefreshControl
-            refreshing={archive.isRefetching && !archive.isFetchingNextPage}
-            onRefresh={() => void archive.refetch()}
+            refreshing={pulling}
+            onRefresh={() => {
+              setPulling(true);
+              void archive.refetch().finally(() => setPulling(false));
+            }}
             colors={[c.accent]}
           />
         }

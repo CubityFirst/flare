@@ -1,23 +1,36 @@
+import { useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { FeedItem } from "../../../shared/types";
-import { plainText, shortTime } from "../lib/format";
+import { isPendingUrgent } from "../lib/feed";
+import { PRIORITY_LABEL, plainText, shortTime } from "../lib/format";
 import { useColors } from "../lib/theme";
 import { PriorityBadge } from "./ui";
-
-/** An urgent alert that is still repeating, waiting for someone to acknowledge it. */
-export function isPendingUrgent(item: FeedItem) {
-  const r = item.receipt;
-  return Boolean(r && !r.acknowledged && !r.expired && !r.cancelled);
-}
 
 export function FeedRow({ item, onPress }: { item: FeedItem; onPress: () => void }) {
   const c = useColors();
   // The archive keeps whether a message was read, but doesn't point it out.
   const unread = item.readAt === null && item.archivedAt === null;
   const pendingAck = isPendingUrgent(item);
+  const text = useMemo(() => plainText(item.body, item.html), [item.body, item.html]);
+  const r = item.receipt;
+  const missed = r && r.expired && !r.acknowledged && !r.cancelled;
   const source = [item.appName ?? item.senderName, item.groupName && `to ${item.groupName}`].filter(Boolean).join(" · ");
   return (
     <Pressable
+      accessibilityRole="button"
+      // The unread dot is only visible, so say it.
+      accessibilityLabel={[
+        unread && "Unread",
+        source || "Flare",
+        shortTime(item.createdAt),
+        item.title,
+        text,
+        PRIORITY_LABEL[item.priority],
+        pendingAck && "Needs acknowledging",
+        missed && "Nobody acknowledged this",
+      ]
+        .filter(Boolean)
+        .join(", ")}
       onPress={onPress}
       android_ripple={{ color: "rgba(127,127,127,0.15)" }}
       style={[styles.row, pendingAck && { backgroundColor: c.dangerSoft }]}
@@ -36,12 +49,13 @@ export function FeedRow({ item, onPress }: { item: FeedItem; onPress: () => void
           </Text>
         ) : null}
         <Text numberOfLines={3} style={[styles.body, { color: item.title ? c.muted : c.text }]}>
-          {plainText(item.body, item.html)}
+          {text}
         </Text>
         {item.priority !== 0 || pendingAck ? (
           <View style={styles.badges}>
             <PriorityBadge priority={item.priority} />
-            {pendingAck ? <Text style={{ color: c.danger, fontSize: 12, fontWeight: "600" }}>Needs acknowledging</Text> : null}
+            {pendingAck ? <Text style={[styles.state, { color: c.danger }]}>Needs acknowledging</Text> : null}
+            {missed ? <Text style={[styles.state, { color: c.warn }]}>Nobody acknowledged this</Text> : null}
           </View>
         ) : null}
       </View>
@@ -62,6 +76,7 @@ const styles = StyleSheet.create({
   time: { fontSize: 13 },
   title: { fontSize: 16 },
   body: { fontSize: 15, lineHeight: 21 },
-  badges: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 },
+  state: { fontSize: 12, fontWeight: "600" },
+  badges: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 4 },
   separator: { height: StyleSheet.hairlineWidth, marginLeft: 24 },
 });

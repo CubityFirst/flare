@@ -48,7 +48,8 @@ export function SnackbarProvider({ children }: { children: ReactNode }) {
             </Text>
             {snack.actionLabel ? (
               <Pressable
-                hitSlop={12}
+                hitSlop={{ left: 16, right: 16 }}
+                style={styles.actionButton}
                 accessibilityRole="button"
                 onPress={() => {
                   clearTimeout(timer.current);
@@ -75,12 +76,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 16,
-    paddingVertical: 14,
+    minHeight: 48,
     paddingHorizontal: 16,
     borderRadius: 12,
     backgroundColor: "#2b2930",
     elevation: 6,
   },
-  message: { flex: 1, color: "#f4f3f6", fontSize: 15 },
+  message: { flex: 1, color: "#f4f3f6", fontSize: 15, paddingVertical: 14 },
+  actionButton: { minHeight: 48, justifyContent: "center" },
   action: { color: "#f0abfc", fontSize: 15, fontWeight: "700" },
 });

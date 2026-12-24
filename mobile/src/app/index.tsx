@@ -1,18 +1,19 @@
 import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
-import { Link, Stack, useRouter } from "expo-router";
-import { useMemo } from "react";
+import { Stack, useRouter } from "expo-router";
+import { useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, StyleSheet, Text, View } from "react-native";
 import Animated, { LinearTransition } from "react-native-reanimated";
-import { FeedRow, FeedSeparator, isPendingUrgent } from "../components/feed-row";
+import { FeedRow, FeedSeparator } from "../components/feed-row";
 import { ARCHIVE_GREY, SwipeRow } from "../components/swipe-row";
-import { Button, Centered } from "../components/ui";
-import { ApiError } from "../lib/api";
+import { Button, Centered, IconButton, RefreshNotice, TextButton } from "../components/ui";
+import { countLabel, splitFeed } from "../lib/feed";
 import { useFeed, useFeedActions, useLiveFeed, useMe, usePushRegistration } from "../lib/queries";
 import { useSession } from "../lib/session";
 import { useColors } from "../lib/theme";
 
 export default function Feed() {
   const c = useColors();
+  const router = useRouter();
   const me = useMe();
   const active = me.data?.user.status === "active";
   usePushRegistration(active);
@@ -22,17 +23,17 @@ export default function Feed() {
     <Stack.Screen
       options={{
         headerRight: () => (
-          <Link href="/settings" asChild>
-            <Pressable accessibilityLabel="Settings" hitSlop={12} style={{ padding: 4 }}>
-              <MaterialCommunityIcons name="cog-outline" size={24} color={c.text} />
-            </Pressable>
-          </Link>
+          <View style={{ flexDirection: "row" }}>
+            {active ? <IconButton icon="archive-outline" label="Archive" onPress={() => router.push("/archive")} /> : null}
+            <IconButton icon="cog-outline" label="Settings" onPress={() => router.push("/settings")} />
+          </View>
         ),
       }}
     />
   );
 
-  if (me.isPending) {
+  // Between attempts the query goes back to "pending"; keep the explanation up rather than flicker.
+  if (me.isPending && me.errorUpdateCount === 0) {
     return (
       <Centered>
         {header}
@@ -40,12 +41,12 @@ export default function Feed() {
       </Centered>
     );
   }
-  if (me.error || !me.data) {
+  if (!me.data) {
     return (
       <Centered>
         {header}
         <Text style={[styles.emptyTitle, { color: c.text }]}>Can't load your account</Text>
-        <Text style={[styles.emptyText, { color: c.muted }]}>{me.error?.message}</Text>
+        <Text style={[styles.emptyText, { color: c.muted }]}>{me.error?.message ?? "Trying again…"}</Text>
         <Button title="Try again" variant="secondary" onPress={() => me.refetch()} />
       </Centered>
     );
@@ -86,104 +87,124 @@ function FeedList() {
   const c = useColors();
   const router = useRouter();
   const feed = useFeed();
-  const { readAll, markRead, markUnread, archive, archiveRead } = useFeedActions();
-  const items = useMemo(() => feed.data?.pages.flatMap((p) => p.items) ?? [], [feed.data]);
+  const me = useMe();
+  const [pulling, setPulling] = useState(false);
+  const { readAll, markRead, markUnread, archive, archiveRead, acknowledge } = useFeedActions();
+  const { urgent, items } = useMemo(() => splitFeed(feed.data?.pages), [feed.data]);
   const unread = feed.data?.pages[0]?.unread ?? 0;
   const archived = feed.data?.pages[0]?.archived ?? 0;
-  const anyRead = items.some((i) => i.readAt !== null && !isPendingUrgent(i));
+  const anyRead = items.some((i) => i.readAt !== null);
+  const newest = Math.max(0, ...[...urgent, ...items].map((i) => i.createdAt));
+  const error = feed.error ?? me.error;
 
-  if (feed.isPending) {
+  if (feed.isPending && feed.errorUpdateCount === 0) {
     return (
       <Centered>
         <ActivityIndicator color={c.accent} />
       </Centered>
     );
   }
-  if (feed.error) {
+  if (!feed.data) {
     return (
       <Centered>
         <Text style={[styles.emptyTitle, { color: c.text }]}>Can't load messages</Text>
-        <Text style={[styles.emptyText, { color: c.muted }]}>
-          {feed.error instanceof ApiError ? feed.error.message : String(feed.error)}
-        </Text>
+        <Text style={[styles.emptyText, { color: c.muted }]}>{feed.error?.message ?? "Trying again…"}</Text>
         <Button title="Try again" variant="secondary" onPress={() => feed.refetch()} />
       </Centered>
     );
   }
 
+  const refresh = () => Promise.all([feed.isFetchNextPageError ? feed.fetchNextPage() : feed.refetch(), me.error && me.refetch()]);
+
   return (
-    <Animated.FlatList
-      data={items}
-      keyExtractor={(i) => i.id}
-      // Rows below a swiped-away message slide up into its place.
-      itemLayoutAnimation={LinearTransition.duration(200)}
-      renderItem={({ item }) => {
-        // Urgent alerts that are still repeating stay put until they're acknowledged.
-        const locked = isPendingUrgent(item);
-        return (
+    <>
+      {error ? <RefreshNotice message={error.message} busy={feed.isFetching || me.isFetching} onRetry={() => void refresh()} /> : null}
+      <Animated.FlatList
+        data={items}
+        keyExtractor={(i) => i.id}
+        // Rows below a swiped-away message slide up into its place.
+        itemLayoutAnimation={LinearTransition.duration(200)}
+        renderItem={({ item }) => (
           <SwipeRow
             left={
-              locked
-                ? undefined
-                : item.readAt === null
-                  ? { label: "Read", icon: "email-open-outline", color: c.accent, onSwipe: () => markRead.mutate(item.id) }
-                  : { label: "Unread", icon: "email-outline", color: c.accent, onSwipe: () => markUnread.mutate(item.id) }
+              item.readAt === null
+                ? { label: "Read", icon: "email-open-outline", color: c.accent, onSwipe: () => markRead.mutate(item.id) }
+                : { label: "Unread", icon: "email-outline", color: c.accent, onSwipe: () => markUnread.mutate(item.id) }
             }
-            right={
-              locked
-                ? undefined
-                : { label: "Archive", icon: "archive-arrow-down-outline", color: ARCHIVE_GREY, onSwipe: () => archive.mutate(item.id), removes: true }
-            }
+            right={{
+              label: "Archive",
+              icon: "archive-arrow-down-outline",
+              color: ARCHIVE_GREY,
+              onSwipe: () => archive.mutate(item.id),
+              removes: true,
+            }}
           >
             <FeedRow item={item} onPress={() => router.push(`/item/${item.id}`)} />
           </SwipeRow>
-        );
-      }}
-      ItemSeparatorComponent={FeedSeparator}
-      refreshControl={
-        <RefreshControl refreshing={feed.isRefetching && !feed.isFetchingNextPage} onRefresh={() => void feed.refetch()} colors={[c.accent]} />
-      }
-      onEndReachedThreshold={0.5}
-      onEndReached={() => {
-        if (feed.hasNextPage && !feed.isFetchingNextPage) void feed.fetchNextPage();
-      }}
-      ListHeaderComponent={
-        unread > 0 || anyRead ? (
-          <View style={styles.listHeader}>
-            <Text style={{ color: c.muted, fontSize: 14, flex: 1 }}>{unread > 0 ? `${unread} unread` : ""}</Text>
-            {unread > 0 ? (
-              <Pressable onPress={() => readAll.mutate()} hitSlop={8}>
-                <Text style={[styles.headerAction, { color: c.accent }]}>Mark all read</Text>
-              </Pressable>
+        )}
+        ItemSeparatorComponent={FeedSeparator}
+        refreshControl={
+          <RefreshControl
+            refreshing={pulling}
+            onRefresh={() => {
+              setPulling(true);
+              void feed.refetch().finally(() => setPulling(false));
+            }}
+            colors={[c.accent]}
+          />
+        }
+        onEndReachedThreshold={0.5}
+        onEndReached={() => {
+          if (feed.hasNextPage && !feed.isFetchingNextPage) void feed.fetchNextPage();
+        }}
+        ListHeaderComponent={
+          <>
+            {/* Pinned until someone acknowledges them, so there's nothing to swipe. */}
+            {urgent.map((item) => (
+              <View key={item.id} style={[styles.urgent, { backgroundColor: c.dangerSoft, borderColor: c.danger }]}>
+                <FeedRow item={item} onPress={() => router.push(`/item/${item.id}`)} />
+                <Button
+                  title="Acknowledge"
+                  variant="danger"
+                  style={styles.acknowledge}
+                  loading={acknowledge.isPending && acknowledge.variables === item.receipt?.id}
+                  onPress={() => item.receipt && acknowledge.mutate(item.receipt.id)}
+                />
+              </View>
+            ))}
+            {unread > 0 || anyRead ? (
+              <View style={styles.listHeader}>
+                <Text style={{ color: c.muted, fontSize: 14, flexGrow: 1 }}>{unread > 0 ? `${unread} unread` : ""}</Text>
+                {unread > 0 ? <TextButton title="Mark all read" onPress={() => readAll.mutate(newest)} disabled={readAll.isPending} /> : null}
+                {anyRead ? <TextButton title="Archive read" onPress={() => archiveRead.mutate()} disabled={archiveRead.isPending} /> : null}
+              </View>
             ) : null}
-            {anyRead ? (
-              <Pressable onPress={() => archiveRead.mutate()} hitSlop={8}>
-                <Text style={[styles.headerAction, { color: c.accent }]}>Archive read</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : undefined
-      }
-      ListFooterComponent={
-        feed.isFetchingNextPage ? (
-          <ActivityIndicator style={{ margin: 16 }} color={c.accent} />
-        ) : !feed.hasNextPage && archived > 0 ? (
-          <ArchiveLink count={archived} onPress={() => router.push("/archive")} />
-        ) : undefined
-      }
-      ListEmptyComponent={
-        <View style={styles.empty}>
-          <MaterialCommunityIcons name={archived > 0 ? "check-all" : "bell-outline"} size={48} color={c.muted} />
-          <Text style={[styles.emptyTitle, { color: c.text }]}>{archived > 0 ? "All caught up" : "No messages yet"}</Text>
-          <Text style={[styles.emptyText, { color: c.muted }]}>
-            {archived > 0
-              ? "New messages show up here. Older ones are in the archive."
-              : "Messages sent to you show up here. Send yourself a test from Settings."}
-          </Text>
-        </View>
-      }
-      contentContainerStyle={items.length === 0 ? { flexGrow: 1 } : { paddingBottom: 32 }}
-    />
+          </>
+        }
+        ListFooterComponent={
+          feed.isFetchingNextPage ? (
+            <ActivityIndicator style={{ margin: 16 }} color={c.accent} />
+          ) : !feed.hasNextPage && archived > 0 ? (
+            <ArchiveLink count={archived} onPress={() => router.push("/archive")} />
+          ) : undefined
+        }
+        ListEmptyComponent={
+          // Not "all caught up" while an alert waits above.
+          urgent.length > 0 ? undefined : (
+            <View style={styles.empty}>
+              <MaterialCommunityIcons name={archived > 0 ? "check-all" : "bell-outline"} size={48} color={c.muted} />
+              <Text style={[styles.emptyTitle, { color: c.text }]}>{archived > 0 ? "All caught up" : "No messages yet"}</Text>
+              <Text style={[styles.emptyText, { color: c.muted }]}>
+                {archived > 0
+                  ? "New messages show up here. Older ones are in the archive."
+                  : "Messages sent to you show up here. Send yourself a test from Settings."}
+              </Text>
+            </View>
+          )
+        }
+        contentContainerStyle={items.length === 0 ? { flexGrow: 1 } : { paddingBottom: 32 }}
+      />
+    </>
   );
 }
 
@@ -193,21 +214,23 @@ function ArchiveLink({ count, onPress }: { count: number; onPress: () => void })
     <Pressable
       onPress={onPress}
       accessibilityRole="link"
-      accessibilityLabel={`Archive, ${count} ${count === 1 ? "message" : "messages"}`}
+      accessibilityLabel={`Archive, ${countLabel(count)} ${count === 1 ? "message" : "messages"}`}
       android_ripple={{ color: "rgba(127,127,127,0.15)" }}
       style={[styles.archiveLink, { borderTopColor: c.border }]}
     >
       <MaterialCommunityIcons name="archive-outline" size={20} color={c.muted} />
       <Text style={{ flex: 1, color: c.text, fontSize: 15 }}>Archive</Text>
-      <Text style={{ color: c.muted, fontSize: 15, fontVariant: ["tabular-nums"] }}>{count}</Text>
+      <Text style={{ color: c.muted, fontSize: 15, fontVariant: ["tabular-nums"] }}>{countLabel(count)}</Text>
       <MaterialCommunityIcons name="chevron-right" size={20} color={c.muted} />
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  listHeader: { flexDirection: "row", alignItems: "center", gap: 20, paddingHorizontal: 16, paddingVertical: 10 },
-  headerAction: { fontSize: 14, fontWeight: "600" },
+  // Wraps at large text sizes.
+  listHeader: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, paddingLeft: 16, paddingRight: 8 },
+  urgent: { marginHorizontal: 12, marginTop: 12, borderRadius: 14, borderWidth: 1, overflow: "hidden" },
+  acknowledge: { marginHorizontal: 12, marginBottom: 12 },
   archiveLink: {
     flexDirection: "row",
     alignItems: "center",

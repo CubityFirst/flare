@@ -1,12 +1,19 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useState } from "react";
+import { AppState } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SnackbarProvider } from "../components/snackbar";
 import { ApiError } from "../lib/api";
 import { SessionProvider, useSession } from "../lib/session";
 import { useColors } from "../lib/theme";
+
+// Lets React Query refresh when the user comes back to the app, and stop polling while they're away.
+focusManager.setEventListener((setFocused) => {
+  const sub = AppState.addEventListener("change", (state) => setFocused(state === "active"));
+  return () => sub.remove();
+});
 
 export default function RootLayout() {
   const [queryClient] = useState(

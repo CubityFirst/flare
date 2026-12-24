@@ -5,13 +5,13 @@ import com.google.firebase.messaging.RemoteMessage
 
 /**
  * Receives Flare's data-only FCM messages, even when the app is closed, and shows them.
- * onMessageReceived runs on a background thread, so it can wait for the alert sound to finish
- * (keeping the process alive while it plays).
+ * Firebase hands messages over one at a time on a background thread, so this returns quickly: the
+ * sound plays on its own (see AlertSoundService) and never holds up the next message.
  */
 class FlareMessagingService : FirebaseMessagingService() {
   override fun onMessageReceived(message: RemoteMessage) {
     val raw = message.data["flare"] ?: return
-    FlareNotifier.handle(applicationContext, raw, waitForSound = true)
+    FlareNotifier.handle(applicationContext, raw, background = true)
   }
 
   /** Google rotated this phone's token: tell Flare straight away, app open or not. */

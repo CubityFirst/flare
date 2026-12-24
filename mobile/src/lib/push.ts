@@ -20,8 +20,11 @@ export type Registration =
   | { state: "no-firebase" }
   | { state: "error"; message: string };
 
-/** Registers this phone's FCM token with the signed-in account (safe to repeat). */
-export async function registerDevice(api: Api, name: string): Promise<Registration> {
+/**
+ * Registers this phone's FCM token with the signed-in account (safe to repeat). Flare leaves a
+ * phone that was paused from somewhere else paused, unless `enable` says the user wants it back on.
+ */
+export async function registerDevice(api: Api, name: string, enable = false): Promise<Registration> {
   let token: string | null;
   try {
     token = await FlarePush.getFcmToken();
@@ -30,7 +33,15 @@ export async function registerDevice(api: Api, name: string): Promise<Registrati
   }
   if (!token) return { state: "no-firebase" };
   try {
-    const device = await api.post<FlareDevice>("/api/devices", { name, fcm: { token } });
+    // Tells Flare it's still the same phone after Google swapped its token.
+    const previous = FlarePush.getRegisteredToken();
+    const device = await api.post<FlareDevice>("/api/devices", {
+      name,
+      fcm: { token },
+      ...(enable && { enable }),
+      ...(previous && previous !== token && { replaces: previous }),
+    });
+    FlarePush.setRegisteredToken(token);
     return { state: "registered", device };
   } catch (e) {
     return { state: "error", message: e instanceof Error ? e.message : String(e) };
@@ -44,4 +55,5 @@ export async function unregisterDevice(api: Api): Promise<void> {
   const devices = await api.get<FlareDevice[]>("/api/devices");
   const mine = devices.find((d) => d.kind === "fcm" && d.endpoint === token);
   if (mine) await api.del(`/api/devices/${mine.id}`);
+  FlarePush.setRegisteredToken(null);
 }

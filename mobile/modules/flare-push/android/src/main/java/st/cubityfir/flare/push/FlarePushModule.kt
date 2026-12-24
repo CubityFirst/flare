@@ -65,6 +65,15 @@ class FlarePushModule : Module() {
       }
     }
 
+    Function("getRegisteredToken") {
+      FlareStore(context).registeredToken
+    }
+
+    /** Remembers the token Flare accepted, or null once this phone is removed. */
+    Function("setRegisteredToken") { token: String? ->
+      FlareStore(context).registeredToken = token
+    }
+
     Function("getStatus") {
       val ctx = context
       val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -75,6 +84,7 @@ class FlarePushModule : Module() {
       mapOf(
         "notificationsEnabled" to nmc.areNotificationsEnabled(),
         "urgentChannelEnabled" to channelEnabled(FlareNotifier.CHANNEL_URGENT),
+        "messagesChannelEnabled" to channelEnabled(FlareNotifier.CHANNEL_NORMAL),
         "dndAccess" to nm.isNotificationPolicyAccessGranted,
         "fullScreenAllowed" to FlareNotifier.canUseFullScreen(ctx),
         "overrideVolume" to FlareStore(ctx).overrideVolume,
@@ -114,17 +124,18 @@ class FlarePushModule : Module() {
 
     /** Shows a notification from a payload, exactly as if it had arrived by push. */
     AsyncFunction("showLocal") { payloadJson: String ->
-      FlareNotifier.handle(context, payloadJson, waitForSound = false)
+      FlareNotifier.handle(context, payloadJson, background = false)
     }
 
     /** Plays a built-in sound, e.g. to preview the urgent alert volume. */
     AsyncFunction("previewSound") { slug: String, urgent: Boolean ->
-      AlertPlayer.play(context, slug, null, urgent, "preview")
+      AlertPlayer.play(context, slug, null, urgent, AlertPlayer.PREVIEW_TAG)
       Unit
     }
 
+    /** Stops a preview. A real alert keeps ringing. */
     Function("stopSound") {
-      AlertPlayer.stop()
+      AlertPlayer.stopIfTag(AlertPlayer.PREVIEW_TAG)
     }
   }
 

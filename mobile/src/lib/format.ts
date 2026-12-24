@@ -1,4 +1,5 @@
 import type { Priority } from "../../../shared/types";
+import { parseRichText, richToPlain } from "./rich-text";
 
 /** "now", "5m", "3h", "Tue", "12 Mar" — compact, like a messaging app. */
 export function shortTime(ts: number, now = Date.now()): string {
@@ -21,20 +22,9 @@ export function fullTime(ts: number): string {
   });
 }
 
-/** Messages may be HTML (Pushover-style). The app shows them as plain text. */
+/** A message's text without formatting, for the feed. */
 export function plainText(body: string, html: boolean): string {
-  if (!html) return body;
-  return body
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>\s*/gi, "\n\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, "&")
-    .trim();
+  return html ? richToPlain(parseRichText(body)) : body;
 }
 
 export const PRIORITY_LABEL: Record<Priority, string | null> = {
