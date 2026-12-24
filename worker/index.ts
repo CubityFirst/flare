@@ -1,5 +1,6 @@
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { matchedRoutes } from "hono/route";
 import type { AppEnv } from "./lib/context";
 import { api, INVITE_TTL } from "./routes/api";
 import { MOBILE_MAX_AGE, WEB_MAX_AGE } from "./lib/session";
@@ -18,6 +19,26 @@ app.onError((err, c) => {
 });
 
 app.notFound((c) => c.json({ error: "Not found" }, 404));
+
+const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+/**
+ * Answers 404 or 405 for paths and methods that don't exist, before the routes below ask who is
+ * calling: a 401 for a mistyped address sends people looking for a problem with their key. It
+ * goes by the route list alone, which is public, and never by whether a given item exists.
+ */
+const unknownRoutes: MiddlewareHandler<AppEnv> = async (c, next) => {
+  // "ALL" is middleware, which also matches paths nothing handles.
+  if (matchedRoutes(c).some((r) => r.method !== "ALL")) return next();
+  const allowed = METHODS.filter((m) => app.router.match(m, c.req.path)[0].some(([[, route]]) => route.method !== "ALL"));
+  const [status, message] = allowed.length ? ([405, "Method not allowed"] as const) : ([404, "Not found"] as const);
+  if (allowed.length) c.header("Allow", allowed.join(", "));
+  // Pushover's clients expect its error format.
+  if (c.req.path.startsWith("/1/")) return c.json({ status: 0, errors: [message], request: crypto.randomUUID() }, status);
+  return c.json({ error: message }, status);
+};
+app.use("/api/*", unknownRoutes);
+app.use("/1/*", unknownRoutes);
 
 // API-key routes are mounted before the session API so its auth middleware doesn't apply.
 app.route("/api/v1", v1);

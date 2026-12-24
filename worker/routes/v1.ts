@@ -116,7 +116,7 @@ v1.get("/receipts/:id", async (c) => {
 
 v1.post("/receipts/:id/cancel", async (c) => {
   const r = await ownReceipt(c, c.req.param("id"), { body: await flexibleBody(c) });
-  const cancelled = await cancelReceipt(c.env, r.id);
+  const cancelled = await cancelReceipt(c.env, c.executionCtx as ExecutionContext, r.id);
   return c.json({ ok: true, cancelled });
 });
 
@@ -138,7 +138,10 @@ pushoverCompat.post("/messages.json", async (c) => {
   const { app, user } = await authenticateKey(c, body);
   // Only sends count: receipt polling and cancelling must never be blocked by a busy sender.
   await limitUser(c.env, user.id);
-  const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, body);
+  // Not a usable sound name at all: ignored like any other unknown sound (see resolveSound).
+  const sound = typeof body?.sound === "string" && body.sound.trim().length <= 64 ? body.sound : undefined;
+  const input = { ...body, sound };
+  const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, user, app, input, { pushover: true });
   return c.json({
     status: 1,
     request: res.id,
@@ -170,7 +173,7 @@ pushoverCompat.get("/receipts/:file", async (c) => {
 pushoverCompat.post("/receipts/:id/cancel.json", async (c) => {
   // Pushover clients send the token as a form field.
   const r = await ownReceipt(c, c.req.param("id"), { body: await flexibleBody(c) });
-  await cancelReceipt(c.env, r.id);
+  await cancelReceipt(c.env, c.executionCtx as ExecutionContext, r.id);
   return c.json({ status: 1 });
 });
 
