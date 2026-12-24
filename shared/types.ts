@@ -229,5 +229,11 @@ export interface PushPayload {
   receipt: string | null;
   /** 1 on the first send of an urgent alert, then 2, 3, … on each repeat. */
   attempt: number;
+  /**
+   * Urgent only: seconds between repeats, and when they stop (epoch ms). The Android app uses
+   * them to keep repeating on its own when the server's repeats stop reaching it.
+   */
+  retry?: number | null;
+  expireAt?: number | null;
   ts: number;
 }

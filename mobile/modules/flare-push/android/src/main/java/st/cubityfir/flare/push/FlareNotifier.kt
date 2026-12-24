@@ -21,7 +21,8 @@ import org.json.JSONObject
  *    0 normal  sound + short vibration
  *    1 high    heads-up, stays until dismissed
  *    2 urgent  alarm-volume sound, long vibration, full screen if allowed, Acknowledge button;
- *              repeats from the server replace the same notification
+ *              repeats from the server replace the same notification, and the phone repeats
+ *              on its own if they stop arriving (LocalRepeat)
  *
  * Everything that isn't an urgent alert gets a Mark read button instead.
  *
@@ -47,6 +48,12 @@ object FlareNotifier {
     val url: String?,
     val receipt: String?,
     val attempt: Int,
+    val retry: Int?,
+    val expireAt: Long?,
+    /** Repeated by the phone itself (LocalRepeat) rather than pushed by the server. */
+    val local: Boolean,
+    /** A local repeat that couldn't reach Flare. */
+    val offline: Boolean,
     val ts: Long,
   ) {
     val urgent get() = priority >= 2
@@ -68,6 +75,10 @@ object FlareNotifier {
           url = str("url"),
           receipt = str("receipt"),
           attempt = o.optInt("attempt", 1),
+          retry = o.optInt("retry", 0).takeIf { it > 0 },
+          expireAt = o.optLong("expireAt", 0).takeIf { it > 0 },
+          local = o.optBoolean("local", false),
+          offline = o.optBoolean("offline", false),
           ts = o.optLong("ts", System.currentTimeMillis()),
         )
       }
@@ -120,7 +131,7 @@ object FlareNotifier {
   private fun flags() = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 
   /** Opens the message in the app (flare://item/<deliveryId>). */
-  private fun openIntent(context: Context, p: Payload): PendingIntent {
+  fun openIntent(context: Context, p: Payload): PendingIntent {
     val uri = Uri.parse(if (p.deliveryId != null) "flare://item/${Uri.encode(p.deliveryId)}" else "flare://")
     val intent = Intent(Intent.ACTION_VIEW, uri).setPackage(context.packageName)
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -179,7 +190,7 @@ object FlareNotifier {
 
     if (p.urgent && p.receipt != null) {
       builder.addAction(0, "Acknowledge", actionIntent(context, ActionReceiver.ACTION_ACK, p, 1))
-      if (p.attempt > 1) builder.setSubText("Repeat ${p.attempt}")
+      if (p.attempt > 1) builder.setSubText(if (p.offline) "Repeat ${p.attempt} · no connection" else "Repeat ${p.attempt}")
     } else if (p.deliveryId != null) {
       builder.addAction(0, "Mark read", actionIntent(context, ActionReceiver.ACTION_READ, p, 4))
     }
@@ -198,6 +209,8 @@ object FlareNotifier {
       Log.w(TAG, "Notification permission missing", e)
       return
     }
+    // Ring again from the phone if the server's next repeat doesn't arrive (see LocalRepeat).
+    if (p.urgent) LocalRepeat.schedule(context, p, raw)
 
     // The user can silence a whole channel in Android's settings; respect that for our sound too.
     val muted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&

@@ -239,6 +239,9 @@ export async function sendMessage(
       url: input.url ?? null,
       appName: app?.name ?? null,
       receipt: receiptId,
+      // Only an alert that repeats says so: the phone rings on its own when an expected repeat is
+      // missing, and must not for one that was only ever going to be sent once.
+      ...(repeats ? { retrySeconds: retry, expireAt } : {}),
     });
     ctx.waitUntil(
       pushToTargets(env, targets, content, {

@@ -87,6 +87,8 @@ export class UrgentAlert extends DurableObject<Env> {
       appName: r.app_name,
       receipt: r.id,
       attempt,
+      retrySeconds: r.retry_seconds,
+      expireAt: r.expire_at,
     });
     try {
       await pushToTargets(env, targets, content, { ttl: Math.min(r.retry_seconds * 2, 3600), topic: r.id });
