@@ -108,6 +108,7 @@ class FlarePushModule : Module() {
 
     /** Clears an urgent alert's notification and sound after it was acknowledged in the app. */
     Function("dismissAlert") { receipt: String ->
+      LocalRepeat.cancel(context, receipt)
       FlareNotifier.dismiss(context, "urgent-$receipt")
     }
 

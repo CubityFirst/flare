@@ -57,6 +57,8 @@ export function buildPushContent(m: {
   appName: string | null;
   receipt: string | null;
   attempt?: number;
+  retrySeconds?: number;
+  expireAt?: number;
 }): PushContent {
   return {
     messageId: m.id,
@@ -68,6 +70,7 @@ export function buildPushContent(m: {
     url: m.url,
     receipt: m.receipt,
     attempt: m.attempt ?? 1,
+    ...(m.receipt && m.retrySeconds && m.expireAt ? { retry: m.retrySeconds, expireAt: m.expireAt } : {}),
   };
 }
 

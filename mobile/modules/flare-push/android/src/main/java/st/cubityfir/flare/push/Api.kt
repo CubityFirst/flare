@@ -50,6 +50,30 @@ object Api {
     }
   }
 
+  /**
+   * GETs JSON with short timeouts. Returns the HTTP status (-1 if Flare couldn't be reached)
+   * and the parsed body when it was a 200.
+   */
+  fun getJson(context: Context, path: String): Pair<Int, JSONObject?> {
+    val conn = try {
+      open(FlareStore(context), path, "GET")
+    } catch (e: Exception) {
+      null
+    } ?: return -1 to null
+    return try {
+      conn.connectTimeout = 5_000
+      conn.readTimeout = 5_000
+      val status = conn.responseCode
+      val body = if (status == 200) JSONObject(conn.inputStream.bufferedReader().use { it.readText() }) else null
+      status to body
+    } catch (e: Exception) {
+      Log.w(TAG, "GET $path failed", e)
+      -1 to null
+    } finally {
+      conn.disconnect()
+    }
+  }
+
   /** Registers (or re-registers) this phone's FCM token with the signed-in account. */
   fun registerDevice(context: Context, token: String): Int {
     val store = FlareStore(context)
