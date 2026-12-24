@@ -96,7 +96,7 @@ export async function enablePush(vapidPublicKey: string, name: string) {
     }
   }
   sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
-  return api.registerDevice({ name, subscription: sub.toJSON() });
+  return api.registerDevice({ name, enable: true, subscription: sub.toJSON() });
 }
 
 export async function disablePushOnThisDevice() {

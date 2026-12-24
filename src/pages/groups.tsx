@@ -198,7 +198,7 @@ export function GroupsPage() {
     <>
       <PageHeader
         title="Groups"
-        description="Notify several people at once. People join by accepting an invitation, and can mute a group without leaving it."
+        description="Notify several people at once. People join by accepting an invitation, and can mute a group to keep its messages in their feed without notifications."
         actions={
           <Button onClick={() => setCreating(true)}>
             <Plus /> New group
@@ -240,7 +240,11 @@ export function GroupsPage() {
                   <p className="flex items-center gap-2 text-sm font-medium">
                     <span className="truncate">{g.name}</span>
                     {g.myRole === "owner" && <Badge variant="secondary">Owner</Badge>}
-                    {g.muted && <BellOff className="size-3.5 text-muted-foreground" aria-label="Muted" />}
+                    {g.muted && (
+                      <Badge variant="outline">
+                        <BellOff /> Muted
+                      </Badge>
+                    )}
                   </p>
                   <p className="text-xs wrap-anywhere text-muted-foreground">
                     <span className="font-mono">group:{g.slug}</span> · {g.memberCount} {g.memberCount === 1 ? "member" : "members"}

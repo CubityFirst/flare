@@ -237,6 +237,56 @@ describe("group invitations", () => {
   });
 });
 
+describe("a group's last owner", () => {
+  const LAST_OWNER = /needs at least one owner/;
+  /** Alice and Bob both own the group, and Bob leaves just as the next change to its members is about to be written. */
+  async function bobLeavesMeanwhile() {
+    const t = await setup();
+    t.db.prepare("INSERT INTO group_members (group_id, user_id, role, created_at) VALUES ('g1', 'bob', 'owner', 0)").run();
+    const prepare = t.env.DB.prepare.bind(t.env.DB);
+    t.env.DB.prepare = (sql: string) => {
+      if (/^\s*(DELETE FROM|UPDATE) group_members/.test(sql)) t.db.exec("DELETE FROM group_members WHERE user_id = 'bob'");
+      return prepare(sql);
+    };
+    return t;
+  }
+
+  it("can't leave, be removed or be demoted", async () => {
+    const t = await setup();
+    for (const [as, method, body] of [
+      ["alice", "DELETE", undefined],
+      ["admin", "DELETE", undefined],
+      ["alice", "PATCH", { role: "member" }],
+    ] as const) {
+      const res = await t.call(as, method, "/groups/g1/members/alice", body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(LAST_OWNER);
+    }
+    expect((await t.call("alice", "GET", "/groups/g1")).body.myRole).toBe("owner");
+  });
+
+  it.each([
+    ["leave", "DELETE", undefined],
+    ["are demoted", "PATCH", { role: "member" }],
+  ])("stays when the other owner leaves at the moment they %s", async (_, method, body) => {
+    const t = await bobLeavesMeanwhile();
+    const res = await t.call("alice", method, "/groups/g1/members/alice", body);
+    expect(t.isMember("bob")).toBe(false);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(LAST_OWNER);
+    expect((await t.call("alice", "GET", "/groups/g1")).body.myRole).toBe("owner");
+  });
+
+  it("can leave once someone else is an owner", async () => {
+    const t = await setup();
+    t.db.prepare("INSERT INTO group_members (group_id, user_id, created_at) VALUES ('g1', 'bob', 0)").run();
+    expect((await t.call("alice", "PATCH", "/groups/g1/members/bob", { role: "owner" })).status).toBe(200);
+    expect((await t.call("alice", "DELETE", "/groups/g1/members/alice")).status).toBe(200);
+    expect(t.isMember("alice")).toBe(false);
+    expect((await t.call("bob", "GET", "/groups/g1")).body.myRole).toBe("owner");
+  });
+});
+
 describe("direct sends", () => {
   it("need a shared group, and a pending invitation isn't one", async () => {
     const t = await setup();

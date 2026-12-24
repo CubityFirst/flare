@@ -62,6 +62,15 @@ const SYNTHS: Record<string, (t: number) => void> = {
   none: () => {},
 };
 
+/** Whether this browser can decode the file and there's any audio in it. */
+export async function canPlay(file: File): Promise<boolean> {
+  try {
+    return (await audio().decodeAudioData(await file.arrayBuffer())).duration > 0;
+  } catch {
+    return false;
+  }
+}
+
 const audioCache = new Map<string, HTMLAudioElement>();
 
 export function playSound(slug: string | null | undefined, url?: string | null) {
