@@ -8,5 +8,7 @@ export default defineConfig({
       "@shared": fileURLToPath(new URL("./shared", import.meta.url)),
     },
   },
+  // mobile/ has its own tsconfig, which needs packages the root install (and CI) doesn't have.
+  tsconfig: "./tsconfig.app.json",
   test: { include: ["test/**/*.test.ts", "src/**/*.test.{ts,tsx}"], environment: "node" },
 });
