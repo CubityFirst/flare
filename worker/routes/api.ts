@@ -33,7 +33,7 @@ import {
 import { randomId, sha256Hex } from "../lib/encoding";
 import { oidcConfigured } from "../lib/oidc";
 import { limitUser } from "../lib/limits";
-import { acknowledgeReceipt, type ReceiptRow, toReceipt } from "../lib/receipts";
+import { acknowledgeReceipt, type ReceiptRow, stopRepeats, toReceipt } from "../lib/receipts";
 import { sendMessage } from "../lib/send";
 import { loadSessionUser } from "../lib/session";
 
@@ -637,7 +637,18 @@ api.patch("/apps/:id", async (c) => {
 
 api.delete("/apps/:id", async (c) => {
   const app = await loadOwnApp(c, c.req.param("id"));
-  await c.env.DB.prepare("DELETE FROM apps WHERE id = ?").bind(app.id).run();
+  // Its keys are what could have cancelled its urgent alerts, so close those too.
+  const now = Date.now();
+  const [cancelled] = await c.env.DB.batch<{ id: string }>([
+    c.env.DB.prepare(
+      `UPDATE receipts SET cancelled_at = ?
+       WHERE message_id IN (SELECT id FROM messages WHERE app_id = ?)
+         AND acknowledged_at IS NULL AND cancelled_at IS NULL AND expired_at IS NULL AND expire_at > ?
+       RETURNING id`,
+    ).bind(now, app.id, now),
+    c.env.DB.prepare("DELETE FROM apps WHERE id = ?").bind(app.id),
+  ]);
+  stopRepeats(c.env, c.executionCtx as ExecutionContext, cancelled.results.map((r) => r.id));
   return c.json({ ok: true });
 });
 

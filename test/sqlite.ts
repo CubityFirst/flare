@@ -16,6 +16,7 @@ export function sqliteEnv() {
     exec: () => ({ results: db.prepare(sql).all(...(args as never[])) }),
   });
   const started: string[] = [];
+  const stopped: string[] = [];
   const env = {
     DB: {
       prepare: (sql: string) => statement(sql),
@@ -33,8 +34,8 @@ export function sqliteEnv() {
     },
     URGENT: {
       idFromName: (name: string) => name,
-      get: (id: string) => ({ start: async () => void started.push(id) }),
+      get: (id: string) => ({ start: async () => void started.push(id), stop: async () => void stopped.push(id) }),
     },
   } as unknown as Env;
-  return { db, env, started };
+  return { db, env, started, stopped };
 }

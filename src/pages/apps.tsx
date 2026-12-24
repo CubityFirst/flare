@@ -223,7 +223,7 @@ function AppCard({ app, onEdit, onSecret }: { app: App; onEdit: () => void; onSe
               </DropdownMenuItem>
               <Confirm
                 title={`Delete ${app.name}?`}
-                description="All of its API keys stop working immediately. Messages already sent stay in feeds."
+                description="All of its API keys stop working immediately, and its urgent alerts still waiting for someone to acknowledge them are cancelled. Messages already sent stay in feeds."
                 onConfirm={() => remove.mutateAsync()}
               >
                 <DropdownMenuItem variant="destructive" onSelect={(e) => e.preventDefault()}>
