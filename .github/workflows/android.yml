@@ -1,0 +1,109 @@
+name: Android
+
+# Builds the Android APK on every change to mobile/. Pushes to main also publish it as a
+# GitHub release, which the website's download link points at (releases/latest/download/flare.apk).
+on:
+  push:
+    branches: [main]
+    paths: [mobile/**, .github/workflows/android.yml]
+  pull_request:
+    paths: [mobile/**, .github/workflows/android.yml]
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      FLARE_VERSION_CODE: ${{ github.run_number }}
+      PUBLISH: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - run: npm ci
+      - run: npm run typecheck
+
+      - name: Add Firebase config
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > google-services.json
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::GOOGLE_SERVICES_JSON is required to publish"; exit 1
+          else
+            echo "::warning::GOOGLE_SERVICES_JSON isn't set, so this build can't receive pushes"
+          fi
+
+      - name: Add upload key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_UPLOAD_KEYSTORE }}
+          PASSWORD: ${{ secrets.ANDROID_UPLOAD_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/upload.p12"
+            {
+              echo "ORG_GRADLE_PROJECT_FLARE_UPLOAD_STORE_FILE=$RUNNER_TEMP/upload.p12"
+              echo "ORG_GRADLE_PROJECT_FLARE_UPLOAD_KEY_ALIAS=upload"
+              echo "ORG_GRADLE_PROJECT_FLARE_UPLOAD_STORE_PASSWORD=$PASSWORD"
+              echo "ORG_GRADLE_PROJECT_FLARE_UPLOAD_KEY_PASSWORD=$PASSWORD"
+            } >> "$GITHUB_ENV"
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::ANDROID_UPLOAD_KEYSTORE is required to publish"; exit 1
+          else
+            echo "::warning::ANDROID_UPLOAD_KEYSTORE isn't set, so this build is debug-signed"
+          fi
+
+      - run: npx expo prebuild --platform android --no-install
+
+      - name: Build APK
+        working-directory: mobile/android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a --no-daemon
+
+      - name: Check signature
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk flare.apk
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          "$apksigner" verify --print-certs flare.apk | tee certs.txt
+          if [ "$PUBLISH" = true ] && grep -q "CN=Android Debug" certs.txt; then
+            echo "::error::Refusing to publish a debug-signed APK"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flare-android-${{ github.run_number }}
+          path: mobile/flare.apk
+
+      - name: Publish release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          gh release create "android-$FLARE_VERSION_CODE" flare.apk \
+            --target "$GITHUB_SHA" \
+            --title "Flare for Android $version (build $FLARE_VERSION_CODE)" \
+            --notes "Built from $GITHUB_SHA. Download **flare.apk** below and open it on your phone to install or update." \
+            --latest

@@ -81,7 +81,12 @@ export function toUser(u: UserRow): User {
 }
 
 api.get("/me", (c) =>
-  c.json<Me>({ user: toUser(c.get("user")), vapidPublicKey: c.env.VAPID_PUBLIC_KEY, appName: c.env.APP_NAME }),
+  c.json<Me>({
+    user: toUser(c.get("user")),
+    vapidPublicKey: c.env.VAPID_PUBLIC_KEY,
+    appName: c.env.APP_NAME,
+    androidApkUrl: c.env.ANDROID_APK_URL,
+  }),
 );
 
 // Everything below needs an approved account.

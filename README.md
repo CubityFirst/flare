@@ -41,7 +41,13 @@ the icons.
 
 ## Android app
 
-Needs JDK 17 and the Android SDK. Put your Firebase `google-services.json` in `mobile/`, then from `mobile/`:
+Download the latest APK from the **Devices** page, or straight from
+[GitHub releases](https://github.com/CubityFirst/flare/releases/latest/download/flare.apk).
+The [Android workflow](.github/workflows/android.yml) builds every change to `mobile/` and publishes a release for each
+one that lands on `main`. It needs these repository secrets: `GOOGLE_SERVICES_JSON` (the file's contents),
+`ANDROID_UPLOAD_KEYSTORE` (the PKCS12 upload key, base64, with alias `upload`) and `ANDROID_UPLOAD_PASSWORD`.
+
+To build it yourself you need JDK 17 and the Android SDK. Put your Firebase `google-services.json` in `mobile/`, then from `mobile/`:
 
 ```sh
 npm install
@@ -82,7 +88,8 @@ approve users automatically. If your provider doesn't know the `roles` scope, dr
 the claim another way.
 
 For the Android app, build with `FLARE_URL=https://<domain>` and your own `google-services.json`, and set
-`FCM_SERVICE_ACCOUNT` to a service account key from the same Firebase project.
+`FCM_SERVICE_ACCOUNT` to a service account key from the same Firebase project. Set `androidApkUrl` in the deployment
+settings to where you host your APK, or to an empty string to hide the download on the Devices page.
 
 ## Not done yet
 

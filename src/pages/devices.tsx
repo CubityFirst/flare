@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellOff, BellRing, Laptop, MoreHorizontal, Pause, Pencil, Share, Smartphone, SquarePlus, Trash2, TriangleAlert } from "lucide-react";
+import { BellOff, BellRing, Download, Laptop, MoreHorizontal, Pause, Pencil, Share, Smartphone, SquarePlus, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { Device } from "@shared/types";
@@ -44,6 +44,31 @@ function InstallInstructions() {
         </ol>
       </AlertDescription>
     </Alert>
+  );
+}
+
+function AndroidApp({ apkUrl }: { apkUrl: string }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Smartphone className="size-5 text-primary" />
+          Android app
+        </CardTitle>
+        <CardDescription>
+          Plays your alert sounds in the background and lets urgent alerts ring through silent mode. Sign in with the
+          same account. Needs Android 7 or later.
+        </CardDescription>
+      </CardHeader>
+      <CardFooter className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <Button asChild>
+          <a href={apkUrl}>
+            <Download /> Download APK
+          </a>
+        </Button>
+        <p className="text-xs text-muted-foreground">Your phone may ask you to allow installs from your browser first.</p>
+      </CardFooter>
+    </Card>
   );
 }
 
@@ -213,6 +238,7 @@ function RenameDialog({ device, onClose }: { device: Device | null; onClose: () 
 }
 
 export function DevicesPage() {
+  const { androidApkUrl } = useMe();
   const qc = useQueryClient();
   const devices = useQuery({ queryKey: ["devices"], queryFn: api.devices });
   const [renaming, setRenaming] = useState<Device | null>(null);
@@ -229,6 +255,7 @@ export function DevicesPage() {
       <PageHeader title="Devices" description="Every browser or installed app that receives your notifications." />
       <div className="space-y-6">
         <ThisDevice devices={devices.data ?? []} onChange={refresh} />
+        {androidApkUrl && !/iPhone|iPad|iPod/.test(navigator.userAgent) && <AndroidApp apkUrl={androidApkUrl} />}
 
         <section className="space-y-3">
           <h2 className="text-sm font-medium text-muted-foreground">All devices</h2>
@@ -295,7 +322,7 @@ export function DevicesPage() {
           <AlertTitle>About alert sounds</AlertTitle>
           <AlertDescription>
             Web push notifications use your device's standard notification sound. Flare plays the chosen alert sound
-            while the app is open. Custom sounds for background notifications will need the native app.
+            while the web app is open.{androidApkUrl && " For alert sounds in the background, use the Android app."}
           </AlertDescription>
         </Alert>
       </div>

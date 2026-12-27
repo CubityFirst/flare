@@ -33,6 +33,8 @@ export interface Me {
   user: User;
   vapidPublicKey: string;
   appName: string;
+  /** Where to download the Android app. Empty if this deployment doesn't offer one. */
+  androidApkUrl: string;
 }
 
 export interface Device {

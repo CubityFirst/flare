@@ -70,6 +70,13 @@ const DEPLOYMENT = {
 	 */
 	androidPackage: "st.cubityfir.flare",
 	androidCertSha256: ["57:11:79:48:FE:5F:3C:B3:EC:94:EF:55:A3:D9:BE:22:DE:40:DE:47:86:93:0F:B5:72:39:9E:45:AD:2B:2C:23"],
+
+	/**
+	 * The Android app download offered on the Devices page. .github/workflows/android.yml
+	 * publishes this one from `main`. The app only talks to the server it was built for
+	 * (FLARE_URL), so point this at your own build, or leave it empty to hide the download.
+	 */
+	androidApkUrl: "https://github.com/CubityFirst/flare/releases/latest/download/flare.apk",
 };
 // ============================================================================================
 
@@ -126,6 +133,7 @@ export default defineConfig(({ mode }) => {
 				VAPID_SUBJECT: bindings.text(DEPLOYMENT.vapidSubject),
 				ANDROID_PACKAGE: bindings.text(DEPLOYMENT.androidPackage),
 				ANDROID_CERT_SHA256: bindings.text(DEPLOYMENT.androidCertSha256.join(",")),
+				ANDROID_APK_URL: bindings.text(DEPLOYMENT.androidApkUrl),
 				RETENTION_DAYS: bindings.text("30"),
 
 				// Production: DEPLOYMENT.d1Id. Apply migrations with `npm run db:migrate:remote`.
