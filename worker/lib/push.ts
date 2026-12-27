@@ -1,6 +1,6 @@
 import type { Priority, PushPayload } from "@shared/types";
-import { fcmConfigured, sendFcm } from "./fcm";
-import { sendWebPush, type Urgency, type VapidKeys } from "./webpush";
+import { type FcmResult, fcmConfigured, fitPayload, sendFcm } from "./fcm";
+import { MAX_PLAINTEXT_BYTES, sendWebPush, type Urgency, type VapidKeys } from "./webpush";
 
 export function vapidKeys(env: Env): VapidKeys | null {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return null;
@@ -39,7 +39,10 @@ function stripHtml(s: string) {
 }
 
 function truncate(s: string, n: number) {
-  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+  if (s.length <= n) return s;
+  // Don't leave half of a surrogate pair (an emoji) before the ellipsis.
+  const end = /[\uD800-\uDBFF]/.test(s[n - 2] ?? "") ? n - 2 : n - 1;
+  return `${s.slice(0, end)}…`;
 }
 
 export function buildPushContent(m: {
@@ -54,6 +57,8 @@ export function buildPushContent(m: {
   appName: string | null;
   receipt: string | null;
   attempt?: number;
+  retrySeconds?: number;
+  expireAt?: number;
 }): PushContent {
   return {
     messageId: m.id,
@@ -65,6 +70,7 @@ export function buildPushContent(m: {
     url: m.url,
     receipt: m.receipt,
     attempt: m.attempt ?? 1,
+    ...(m.receipt && m.retrySeconds && m.expireAt ? { retry: m.retrySeconds, expireAt: m.expireAt } : {}),
   };
 }
 
@@ -74,9 +80,17 @@ function urgencyFor(p: Priority): Urgency {
   return "normal";
 }
 
+/** A Worker can only wait for six responses at once; more would queue with their timeouts running. */
+const CONCURRENCY = 6;
 /**
- * Sends one push per enabled device of each target user. Records per-device status,
- * deletes dead subscriptions and updates each delivery's `pushed` count.
+ * How long one fan-out may take. Work after a response is cut off at 30 seconds, and urgent
+ * alerts can repeat every 30, so stop in time to record what happened.
+ */
+const FAN_OUT_MS = 22_000;
+
+/**
+ * Sends one push per enabled device of each target user. Records per-device status and
+ * deletes dead subscriptions. One device failing never affects the others.
  */
 export async function pushToTargets(
   env: Env,
@@ -105,35 +119,41 @@ export async function pushToTargets(
   }
 
   const now = Date.now();
-  const results = await Promise.all(
-    devices.map(async (d) => {
-      const payload: PushPayload = { v: 1, type: "message", deliveryId: byUser.get(d.user_id)!, ts: now, ...content };
-      if (d.kind === "fcm") {
-        const r = fcm
-          ? await sendFcm(env, d.endpoint, payload, {
-              ttl: opts.ttl,
-              highPriority: content.priority >= 0,
-              collapseKey: opts.topic,
-            })
-          : { ok: false, gone: false, error: "FCM isn't configured" };
-        return { device: d, result: r };
+  const deadline = now + FAN_OUT_MS;
+  const send = async (d: DeviceRow): Promise<FcmResult> => {
+    const payload: PushPayload = { v: 1, type: "message", deliveryId: byUser.get(d.user_id)!, ts: now, ...content };
+    if (d.kind === "fcm") {
+      if (!fcm) return { ok: false, error: "FCM isn't configured" };
+      return sendFcm(env, d.endpoint, payload, {
+        ttl: opts.ttl,
+        highPriority: content.priority >= 0,
+        collapseKey: opts.topic,
+        deadline,
+      });
+    }
+    if (!vapid) return { ok: false, error: "Web Push isn't configured" };
+    return sendWebPush(d, fitPayload(payload, MAX_PLAINTEXT_BYTES), vapid, {
+      ttl: opts.ttl,
+      urgency: urgencyFor(content.priority),
+      topic: opts.topic,
+      deadline,
+    });
+  };
+
+  const results: { device: DeviceRow; result: FcmResult }[] = [];
+  const queue = devices.values();
+  await Promise.all(
+    Array.from({ length: CONCURRENCY }, async () => {
+      for (const device of queue) {
+        const result = await send(device).catch((e): FcmResult => ({ ok: false, error: String((e as Error)?.message ?? e) }));
+        results.push({ device, result });
       }
-      const r = vapid
-        ? await sendWebPush(d, JSON.stringify(payload), vapid, {
-            ttl: opts.ttl,
-            urgency: urgencyFor(content.priority),
-            topic: opts.topic,
-          })
-        : { ok: false, gone: false, error: "Web Push isn't configured" };
-      return { device: d, result: r };
     }),
   );
 
   const stmts: D1PreparedStatement[] = [];
-  const pushedPerUser = new Map<string, number>();
   for (const { device, result } of results) {
     if (result.ok) {
-      pushedPerUser.set(device.user_id, (pushedPerUser.get(device.user_id) ?? 0) + 1);
       stmts.push(
         env.DB.prepare("UPDATE devices SET last_push_at = ?, last_error = NULL WHERE id = ?").bind(now, device.id),
       );
@@ -142,11 +162,6 @@ export async function pushToTargets(
     } else {
       stmts.push(env.DB.prepare("UPDATE devices SET last_error = ? WHERE id = ?").bind(result.error ?? "error", device.id));
     }
-  }
-  for (const [userId, count] of pushedPerUser) {
-    stmts.push(
-      env.DB.prepare("UPDATE deliveries SET pushed = pushed + ? WHERE id = ?").bind(count, byUser.get(userId)!),
-    );
   }
   if (stmts.length) await env.DB.batch(stmts);
   return results.filter((r) => r.result.ok).length;

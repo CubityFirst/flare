@@ -12,6 +12,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Turns a Flare push payload (the same JSON the web app's service worker gets) into a
@@ -21,7 +23,8 @@ import org.json.JSONObject
  *    0 normal  sound + short vibration
  *    1 high    heads-up, stays until dismissed
  *    2 urgent  alarm-volume sound, long vibration, full screen if allowed, Acknowledge button;
- *              repeats from the server replace the same notification
+ *              repeats from the server replace the same notification, and the phone repeats
+ *              on its own if they stop arriving (LocalRepeat)
  *
  * Everything that isn't an urgent alert gets a Mark read button instead.
  *
@@ -47,6 +50,12 @@ object FlareNotifier {
     val url: String?,
     val receipt: String?,
     val attempt: Int,
+    val retry: Int?,
+    val expireAt: Long?,
+    /** Repeated by the phone itself (LocalRepeat) rather than pushed by the server. */
+    val local: Boolean,
+    /** A local repeat that couldn't reach Flare. */
+    val offline: Boolean,
     val ts: Long,
   ) {
     val urgent get() = priority >= 2
@@ -68,6 +77,10 @@ object FlareNotifier {
           url = str("url"),
           receipt = str("receipt"),
           attempt = o.optInt("attempt", 1),
+          retry = o.optInt("retry", 0).takeIf { it > 0 },
+          expireAt = o.optLong("expireAt", 0).takeIf { it > 0 },
+          local = o.optBoolean("local", false),
+          offline = o.optBoolean("offline", false),
           ts = o.optLong("ts", System.currentTimeMillis()),
         )
       }
@@ -75,7 +88,7 @@ object FlareNotifier {
   }
 
   fun ensureChannels(context: Context) {
-    AlertPlayer.appContext = context.applicationContext
+    AlertPlayer.recoverVolume(context)
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val nm = context.getSystemService(NotificationManager::class.java)
     fun channel(id: String, name: String, importance: Int, description: String, block: NotificationChannel.() -> Unit = {}) =
@@ -120,7 +133,7 @@ object FlareNotifier {
   private fun flags() = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 
   /** Opens the message in the app (flare://item/<deliveryId>). */
-  private fun openIntent(context: Context, p: Payload): PendingIntent {
+  fun openIntent(context: Context, p: Payload): PendingIntent {
     val uri = Uri.parse(if (p.deliveryId != null) "flare://item/${Uri.encode(p.deliveryId)}" else "flare://")
     val intent = Intent(Intent.ACTION_VIEW, uri).setPackage(context.packageName)
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -140,10 +153,11 @@ object FlareNotifier {
     if (Build.VERSION.SDK_INT >= 34) context.getSystemService(NotificationManager::class.java).canUseFullScreenIntent() else true
 
   /**
-   * Shows the notification and plays its sound. Call off the main thread: it may download a
-   * custom sound and, with `waitForSound`, blocks until the sound has finished.
+   * Shows the notification and starts its sound. With `background` (a push or an alarm, off the
+   * main thread) it returns once the process is sure to stay alive for the sound. That's at
+   * once, unless Android refuses to start AlertSoundService: then it waits for the sound to end.
    */
-  fun handle(context: Context, raw: String, waitForSound: Boolean) {
+  fun handle(context: Context, raw: String, background: Boolean) {
     val p = try {
       Payload.parse(raw)
     } catch (e: Exception) {
@@ -179,7 +193,7 @@ object FlareNotifier {
 
     if (p.urgent && p.receipt != null) {
       builder.addAction(0, "Acknowledge", actionIntent(context, ActionReceiver.ACTION_ACK, p, 1))
-      if (p.attempt > 1) builder.setSubText("Repeat ${p.attempt}")
+      if (p.attempt > 1) builder.setSubText(if (p.offline) "Repeat ${p.attempt} · no connection" else "Repeat ${p.attempt}")
     } else if (p.deliveryId != null) {
       builder.addAction(0, "Mark read", actionIntent(context, ActionReceiver.ACTION_READ, p, 4))
     }
@@ -198,18 +212,17 @@ object FlareNotifier {
       Log.w(TAG, "Notification permission missing", e)
       return
     }
-
     // The user can silence a whole channel in Android's settings; respect that for our sound too.
     val muted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
       (nmc.getNotificationChannel(channelFor(p))?.importance ?: NotificationManager.IMPORTANCE_DEFAULT) < NotificationManager.IMPORTANCE_DEFAULT
+    var sound: CountDownLatch? = null
     if (p.priority >= 0 && !muted) {
       val absoluteUrl = p.soundUrl?.let { if (it.startsWith("/")) FlareStore(context).baseUrl?.trimEnd('/') + it else it }
-      if (waitForSound) {
-        AlertPlayer.playAndWait(context, p.sound, absoluteUrl, p.urgent, p.tag)
-      } else {
-        AlertPlayer.play(context, p.sound, absoluteUrl, p.urgent, p.tag)
-      }
+      sound = AlertPlayer.play(context, p.sound, absoluteUrl, p.urgent, p.tag)
     }
+    // Ring again from the phone if the server's next repeat doesn't arrive (see LocalRepeat).
+    if (p.urgent) LocalRepeat.schedule(context, p, raw)
+    if (background) sound?.await(20, TimeUnit.SECONDS)
   }
 
   /** Clears a notification and its sound, e.g. after the alert was acknowledged in the app. */

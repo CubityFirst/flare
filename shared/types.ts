@@ -33,6 +33,8 @@ export interface Me {
   user: User;
   vapidPublicKey: string;
   appName: string;
+  /** Where to download the Android app. Empty if this deployment doesn't offer one. */
+  androidApkUrl: string;
 }
 
 export interface Device {
@@ -99,6 +101,31 @@ export interface Group {
   myRole: "owner" | "member" | null;
   muted: boolean;
   members?: GroupMember[];
+  /** Pending invitations. Only returned to people who can manage the group. */
+  invites?: GroupInvite[];
+}
+
+/** A pending invitation, as the group's owners see it. */
+export interface GroupInvite {
+  id: string;
+  email: string;
+  role: "owner" | "member";
+  invitedBy: string | null;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/** A pending invitation, as the invited person sees it. */
+export interface MyInvite {
+  id: string;
+  groupId: string;
+  groupName: string;
+  groupSlug: string;
+  groupDescription: string | null;
+  role: "owner" | "member";
+  invitedBy: string | null;
+  createdAt: number;
+  expiresAt: number;
 }
 
 export interface Sound {
@@ -121,6 +148,8 @@ export interface Receipt {
   acknowledgedBy: string | null;
   lastSentAt: number | null;
   sentCount: number;
+  /** False once the alert is acknowledged, cancelled or expired, and for one that only went out once. */
+  repeating: boolean;
   expired: boolean;
   expireAt: number;
   cancelled: boolean;
@@ -140,16 +169,28 @@ export interface FeedItem {
   urlTitle: string | null;
   appName: string | null;
   senderName: string | null;
+  /** True when you sent it yourself, from the web or with one of your API keys. */
+  fromMe: boolean;
   groupName: string | null;
   createdAt: number;
   readAt: number | null;
+  /** When the recipient archived it (swiped it away). Archived items only show in the archive. */
+  archivedAt: number | null;
   receipt: Receipt | null;
 }
 
 export interface FeedPage {
   items: FeedItem[];
   nextCursor: string | null;
-  unread: number;
+  /** Unread messages in the whole feed. Null on later pages (with a cursor). */
+  unread: number | null;
+  /** How many messages are in the archive, counted up to 101: show "100+" above 100. Null on later pages. */
+  archived: number | null;
+  /**
+   * Every urgent alert still waiting for acknowledgement, newest first, at most 20. They may
+   * also be in `items`. Empty on later pages and in the archive.
+   */
+  urgent: FeedItem[];
 }
 
 /** Request body for sending a message (API key or session). */
@@ -179,6 +220,8 @@ export interface SendMessageResponse {
   id: string;
   recipients: number;
   receipt?: string;
+  /** Set when an urgent alert went out once without repeating, saying why. */
+  warning?: string;
 }
 
 /** The JSON payload delivered to the service worker inside each Web Push message. */
@@ -196,5 +239,11 @@ export interface PushPayload {
   receipt: string | null;
   /** 1 on the first send of an urgent alert, then 2, 3, … on each repeat. */
   attempt: number;
+  /**
+   * Urgent only: seconds between repeats, and when they stop (epoch ms). The Android app uses
+   * them to keep repeating on its own when the server's repeats stop reaching it.
+   */
+  retry?: number | null;
+  expireAt?: number | null;
   ts: number;
 }

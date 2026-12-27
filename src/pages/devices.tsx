@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellOff, BellRing, Download, Laptop, MoreHorizontal, Pencil, Share, Smartphone, SquarePlus, Trash2, TriangleAlert } from "lucide-react";
+import { BellOff, BellRing, Download, Laptop, MoreHorizontal, Pause, Pencil, Share, Smartphone, SquarePlus, Trash2, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { Device } from "@shared/types";
@@ -47,10 +47,7 @@ function InstallInstructions() {
   );
 }
 
-/** Published by .github/workflows/android.yml on every mobile/ change to main. */
-const ANDROID_APK_URL = "https://github.com/CubityFirst/flare/releases/latest/download/flare.apk";
-
-function AndroidApp() {
+function AndroidApp({ apkUrl }: { apkUrl: string }) {
   return (
     <Card>
       <CardHeader>
@@ -65,7 +62,7 @@ function AndroidApp() {
       </CardHeader>
       <CardFooter className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <Button asChild>
-          <a href={ANDROID_APK_URL}>
+          <a href={apkUrl}>
             <Download /> Download APK
           </a>
         </Button>
@@ -83,6 +80,7 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
   const qc = useQueryClient();
   const registered = endpoint ? devices.find((d) => d.endpoint === endpoint) : undefined;
   const active = Boolean(endpoint && registered);
+  const paused = active && !registered?.enabled;
 
   const enable = useMutation({
     mutationFn: () => enablePush(vapidPublicKey, name.trim() || defaultDeviceName()),
@@ -108,11 +106,26 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
     },
   });
 
-  const test = useMutation({
-    mutationFn: () => api.send({ message: "If you can see this, notifications work on this device. 🎉", title: "Test notification", to: "me" }),
+  const resume = useMutation({
+    mutationFn: () => api.updateDevice(registered!.id, { enabled: true }),
     onSuccess: () => {
-      toast.success("Test sent. It should arrive in a few seconds.");
+      toast.success("Notifications resumed on this device");
+      onChange();
+    },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+
+  // Goes to every device that isn't paused, and into the feed, so the text has to be true there too.
+  const test = useMutation({
+    mutationFn: () =>
+      api.send({ message: "If this popped up as a notification, that device is set up correctly.", title: "Test notification", to: "me" }),
+    onSuccess: () => {
+      toast.success("Test sent to all your devices that aren't paused", {
+        description: "If nothing pops up here within a minute, check that your browser and system allow notifications from Flare.",
+      });
       void qc.invalidateQueries({ queryKey: ["feed"] });
+      // By then the push service has usually answered, so a delivery error shows in the list below.
+      setTimeout(onChange, 5000);
     },
     onError: (e) => toast.error(errorMessage(e)),
   });
@@ -123,18 +136,28 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          {active ? <BellRing className="size-5 text-primary" /> : <BellOff className="size-5 text-muted-foreground" />}
+          {paused ? (
+            <Pause className="size-5 text-muted-foreground" />
+          ) : active ? (
+            <BellRing className="size-5 text-primary" />
+          ) : (
+            <BellOff className="size-5 text-muted-foreground" />
+          )}
           This device
-          {active && <Badge variant="secondary">Receiving notifications</Badge>}
+          {active && support.state !== "denied" && (
+            <Badge variant={paused ? "outline" : "secondary"}>{paused ? "Paused" : "Notifications on"}</Badge>
+          )}
         </CardTitle>
         <CardDescription>
           {support.state === "unsupported"
             ? support.reason
             : support.state === "denied"
               ? "Notifications are blocked for this site. Allow them in your browser or system settings, then reload."
-              : active
-                ? "Push notifications are delivered here even when Flare is closed."
-                : "Turn on push notifications to get alerts here even when Flare is closed."}
+              : paused
+                ? "Nothing pops up on this device until you resume. Messages still arrive in your feed."
+                : active
+                  ? "Alerts are sent here even when Flare is closed."
+                  : "Turn on push notifications to get alerts here even when Flare is closed."}
         </CardDescription>
       </CardHeader>
       {support.state !== "unsupported" && support.state !== "denied" && !active && (
@@ -155,9 +178,15 @@ function ThisDevice({ devices, onChange }: { devices: Device[]; onChange: () => 
           </Button>
         ) : (
           <>
-            <Button onClick={() => test.mutate()} disabled={test.isPending}>
-              Send test notification
-            </Button>
+            {paused ? (
+              <Button onClick={() => resume.mutate()} disabled={resume.isPending}>
+                <BellRing /> Resume notifications
+              </Button>
+            ) : (
+              <Button onClick={() => test.mutate()} disabled={test.isPending}>
+                Send test notification
+              </Button>
+            )}
             <Button variant="outline" onClick={() => disable.mutate()} disabled={disable.isPending}>
               Turn off on this device
             </Button>
@@ -193,7 +222,10 @@ function RenameDialog({ device, onClose }: { device: Device | null; onClose: () 
           <DialogHeader>
             <DialogTitle>Rename device</DialogTitle>
           </DialogHeader>
-          <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required autoFocus />
+          <Field>
+            <FieldLabel htmlFor="device-name">Device name</FieldLabel>
+            <Input id="device-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required autoFocus />
+          </Field>
           <DialogFooter>
             <Button type="submit" disabled={save.isPending}>
               Save
@@ -206,6 +238,7 @@ function RenameDialog({ device, onClose }: { device: Device | null; onClose: () 
 }
 
 export function DevicesPage() {
+  const { androidApkUrl } = useMe();
   const qc = useQueryClient();
   const devices = useQuery({ queryKey: ["devices"], queryFn: api.devices });
   const [renaming, setRenaming] = useState<Device | null>(null);
@@ -213,6 +246,7 @@ export function DevicesPage() {
   const toggle = useMutation({
     mutationFn: (d: Device) => api.updateDevice(d.id, { enabled: !d.enabled }),
     onSuccess: refresh,
+    onError: (e) => toast.error(errorMessage(e)),
   });
   const remove = useMutation({ mutationFn: (d: Device) => api.deleteDevice(d.id), onSuccess: refresh });
 
@@ -221,7 +255,7 @@ export function DevicesPage() {
       <PageHeader title="Devices" description="Every browser or installed app that receives your notifications." />
       <div className="space-y-6">
         <ThisDevice devices={devices.data ?? []} onChange={refresh} />
-        {!/iPhone|iPad|iPod/.test(navigator.userAgent) && <AndroidApp />}
+        {androidApkUrl && !/iPhone|iPad|iPod/.test(navigator.userAgent) && <AndroidApp apkUrl={androidApkUrl} />}
 
         <section className="space-y-3">
           <h2 className="text-sm font-medium text-muted-foreground">All devices</h2>
@@ -237,8 +271,11 @@ export function DevicesPage() {
                   <Laptop className="size-5 shrink-0 text-muted-foreground" />
                 )}
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium">{d.name}</p>
-                  <p className="truncate text-xs text-muted-foreground">
+                  <p className="flex items-center gap-2 text-sm font-medium">
+                    <span className="truncate">{d.name}</span>
+                    {!d.enabled && <Badge variant="outline">Paused</Badge>}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
                     Added {timeAgo(d.createdAt)}
                     {d.lastPushAt && ` · last notification ${timeAgo(d.lastPushAt)}`}
                   </p>
@@ -285,7 +322,7 @@ export function DevicesPage() {
           <AlertTitle>About alert sounds</AlertTitle>
           <AlertDescription>
             Web push notifications use your device's standard notification sound. Flare plays the chosen alert sound
-            while the web app is open. For alert sounds in the background, use the Android app.
+            while the web app is open.{androidApkUrl && " For alert sounds in the background, use the Android app."}
           </AlertDescription>
         </Alert>
       </div>

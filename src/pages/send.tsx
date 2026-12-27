@@ -18,6 +18,10 @@ import { Textarea } from "@/components/ui/textarea";
 import { api, errorMessage } from "@/lib/api";
 
 const NO_APP = "__none__";
+/** Matches the API's limit on `message`. */
+const MESSAGE_MAX = 4096;
+const DEFAULT_RETRY = "60";
+const DEFAULT_EXPIRE = "3600";
 
 function RecipientInput({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
   const [draft, setDraft] = useState("");
@@ -33,12 +37,12 @@ function RecipientInput({ value, onChange }: { value: string[]; onChange: (v: st
     <div className="space-y-2">
       <div className="flex min-h-9 flex-wrap items-center gap-1.5 rounded-lg border bg-transparent px-2 py-1.5 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 dark:bg-input/30">
         {value.map((v) => (
-          <Badge key={v} variant="secondary" className="gap-1 pr-1">
-            {v}
+          <Badge key={v} variant="secondary" className="max-w-full gap-1 pr-1 max-sm:h-10.5 max-sm:pr-0 max-sm:pl-3">
+            <span className="truncate">{v}</span>
             <button
               type="button"
               aria-label={`Remove ${v}`}
-              className="rounded-sm opacity-60 hover:opacity-100"
+              className="flex shrink-0 items-center justify-center rounded-sm opacity-60 hover:opacity-100 max-sm:size-10"
               onClick={() => onChange(value.filter((x) => x !== v))}
             >
               <X className="size-3" />
@@ -65,10 +69,10 @@ function RecipientInput({ value, onChange }: { value: string[]; onChange: (v: st
       {suggestions.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {suggestions.map((s) => (
-            <button key={s} type="button" onClick={() => add(s)}>
-              <Badge variant="outline" className="gap-1 hover:bg-muted">
+            <button key={s} type="button" className="max-w-full" onClick={() => add(s)}>
+              <Badge variant="outline" className="max-w-full gap-1 hover:bg-muted max-sm:h-10 max-sm:px-3">
                 <Plus className="size-3" />
-                {s}
+                <span className="truncate">{s}</span>
               </Badge>
             </button>
           ))}
@@ -99,8 +103,8 @@ export function SendPage() {
   const [urlTitle, setUrlTitle] = useState("");
   const [html, setHtml] = useState(false);
   const [appId, setAppId] = useState<string>(NO_APP);
-  const [retry, setRetry] = useState("60");
-  const [expire, setExpire] = useState("3600");
+  const [retry, setRetry] = useState(DEFAULT_RETRY);
+  const [expire, setExpire] = useState(DEFAULT_EXPIRE);
 
   const body: SendMessageRequest = {
     message: message || "Hello from Flare",
@@ -118,11 +122,20 @@ export function SendPage() {
   const send = useMutation({
     mutationFn: () => api.send({ ...body, message }),
     onSuccess: (res) => {
-      toast.success(`Sent to ${res.recipients} ${res.recipients === 1 ? "person" : "people"}`, {
-        description: res.receipt ? `Receipt ${res.receipt}` : undefined,
-      });
+      const sent = `Sent to ${res.recipients} ${res.recipients === 1 ? "person" : "people"}`;
+      if (res.warning) toast.warning(sent, { description: res.warning });
+      else toast.success(sent, { description: res.receipt ? `Receipt ${res.receipt}` : undefined });
+      // Start the next message afresh, so it doesn't go out urgent by accident. Only the recipients stay.
       setMessage("");
       setTitle("");
+      setPriority(0);
+      setSound(null);
+      setUrl("");
+      setUrlTitle("");
+      setHtml(false);
+      setAppId(NO_APP);
+      setRetry(DEFAULT_RETRY);
+      setExpire(DEFAULT_EXPIRE);
       void qc.invalidateQueries({ queryKey: ["feed"] });
     },
     onError: (e) => toast.error(errorMessage(e)),
@@ -143,7 +156,8 @@ export function SendPage() {
               <FieldLabel htmlFor="to">To</FieldLabel>
               <RecipientInput value={to} onChange={setTo} />
               <FieldDescription>
-                <code>me</code>, <code>group:&lt;slug&gt;</code>, or the email of someone you share a group with.
+                <code>me</code>, <code>group:&lt;slug&gt;</code>, or the email of someone you share a group with. Press Enter or
+                type a comma after each one.
               </FieldDescription>
             </Field>
             <Field>
@@ -151,22 +165,33 @@ export function SendPage() {
               <Input id="title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={250} placeholder="Optional" />
             </Field>
             <Field>
-              <FieldLabel htmlFor="message">Message</FieldLabel>
+              <div className="flex items-baseline justify-between gap-2">
+                <FieldLabel htmlFor="message">Message</FieldLabel>
+                {/* The field stops at the limit without a word, so count down once it gets close. */}
+                {message.length >= MESSAGE_MAX - 500 && (
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {message.length} / {MESSAGE_MAX}
+                  </span>
+                )}
+              </div>
               <Textarea
                 id="message"
                 required
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
-                maxLength={4096}
+                maxLength={MESSAGE_MAX}
                 rows={4}
                 placeholder="The backup finished in 4m 12s."
               />
               <div className="flex items-center gap-2">
                 <Switch id="html" checked={html} onCheckedChange={setHtml} />
                 <FieldLabel htmlFor="html" className="font-normal">
-                  Allow basic HTML (<code>&lt;b&gt; &lt;i&gt; &lt;u&gt; &lt;a&gt; &lt;font color&gt;</code>)
+                  Allow basic HTML
                 </FieldLabel>
               </div>
+              <FieldDescription>
+                Supported tags: <code>&lt;b&gt; &lt;i&gt; &lt;u&gt; &lt;a&gt; &lt;font color&gt;</code>
+              </FieldDescription>
             </Field>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field>
@@ -202,7 +227,8 @@ export function SendPage() {
                   <Input id="expire" type="number" min={30} max={10800} value={expire} onChange={(e) => setExpire(e.target.value)} />
                 </Field>
                 <FieldDescription className="sm:col-span-2">
-                  Re-sent to every recipient until one of them acknowledges it, or it expires (max 3 hours).
+                  Re-sent to every recipient until one of them acknowledges it, or it expires (max 3 hours). Repeats are at
+                  least 30 seconds apart.
                 </FieldDescription>
               </div>
             )}

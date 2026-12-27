@@ -51,6 +51,8 @@ class ActionReceiver : BroadcastReceiver() {
       ACTION_ACK -> {
         AlertPlayer.stopIfTag(tag)
         val receipt = intent.getStringExtra(EXTRA_RECEIPT) ?: return
+        // The user has seen it, so the phone stops repeating even if Flare can't be reached yet.
+        LocalRepeat.cancel(context, receipt)
         val pending = goAsync()
         Thread {
           try {

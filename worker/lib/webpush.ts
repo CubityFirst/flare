@@ -4,6 +4,7 @@
  * - RFC 8292 VAPID authentication (ES256 JWT)
  */
 import { b64urlDecode, b64urlEncode, concat, randomBytes, utf8 } from "./encoding";
+import { fetchWithRetry } from "./retry";
 
 export interface PushSubscriptionKeys {
   endpoint: string;
@@ -23,6 +24,7 @@ export interface PushOptions {
   ttl?: number; // seconds the push service should keep trying
   urgency?: Urgency;
   topic?: string; // replaces an undelivered message with the same topic
+  deadline?: number; // epoch ms after which to stop trying
 }
 
 export interface PushResult {
@@ -34,6 +36,12 @@ export interface PushResult {
 }
 
 const RECORD_SIZE = 4096;
+/**
+ * Largest plaintext that keeps the whole encrypted body within 4096 bytes, the size every push
+ * service must accept (RFC 8030 section 7.2): 86 bytes of header (salt, record size, key length,
+ * 65-byte key), then the plaintext, a 1-byte delimiter and a 16-byte AES-GCM tag.
+ */
+export const MAX_PLAINTEXT_BYTES = 4096 - 86 - 1 - 16;
 
 async function hkdf(salt: Uint8Array<ArrayBuffer>, ikm: Uint8Array<ArrayBuffer>, info: Uint8Array<ArrayBuffer>, length: number) {
   const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
@@ -73,7 +81,7 @@ export async function encryptPayload(
   const nonce = await hkdf(salt, ikm, utf8("Content-Encoding: nonce\0"), 12);
 
   // Single record: plaintext followed by the 0x02 "last record" delimiter.
-  if (plaintext.length + 1 + 16 > RECORD_SIZE) throw new Error("Payload too large");
+  if (plaintext.length > MAX_PLAINTEXT_BYTES) throw new Error("Payload too large");
   const padded = concat(plaintext, new Uint8Array([2]));
   const aesKey = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
   const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, aesKey, padded));
@@ -135,31 +143,35 @@ export async function sendWebPush(
   opts: PushOptions = {},
 ): Promise<PushResult> {
   let body: Uint8Array<ArrayBuffer>;
+  let authorization: string;
   try {
     body = await encryptPayload(sub, utf8(payload));
+    authorization = await vapidAuthorization(sub.endpoint, vapid);
   } catch (e) {
-    return { ok: false, status: 0, gone: true, error: `encrypt: ${(e as Error).message}` };
+    // A local failure (payload too large, bad keys) says nothing about whether the subscription
+    // is alive, so it must never get the device deleted. Only the push service's 404/410 does.
+    return { ok: false, status: 0, gone: false, error: `encrypt: ${(e as Error).message}` };
   }
   const headers: Record<string, string> = {
     "Content-Encoding": "aes128gcm",
     "Content-Type": "application/octet-stream",
     TTL: String(opts.ttl ?? 86400),
     Urgency: opts.urgency ?? "normal",
-    Authorization: await vapidAuthorization(sub.endpoint, vapid),
+    Authorization: authorization,
   };
   if (opts.topic) headers.Topic = opts.topic;
 
-  try {
-    const res = await fetch(sub.endpoint, { method: "POST", headers, body });
-    if (res.ok) return { ok: true, status: res.status, gone: false };
-    const text = (await res.text().catch(() => "")).slice(0, 300);
-    return {
-      ok: false,
-      status: res.status,
-      gone: res.status === 404 || res.status === 410,
-      error: `${res.status} ${text}`.trim(),
-    };
-  } catch (e) {
-    return { ok: false, status: 0, gone: false, error: (e as Error).message };
+  const { res, error } = await fetchWithRetry(sub.endpoint, { method: "POST", headers, body }, opts.deadline);
+  if (!res) return { ok: false, status: 0, gone: false, error };
+  if (res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return { ok: true, status: res.status, gone: false };
   }
+  const text = (await res.text().catch(() => "")).slice(0, 300);
+  return {
+    ok: false,
+    status: res.status,
+    gone: res.status === 404 || res.status === 410,
+    error: `${res.status} ${text}`.trim(),
+  };
 }

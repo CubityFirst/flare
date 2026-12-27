@@ -8,17 +8,33 @@ import type {
   FeedItem,
   FeedPage,
   Group,
+  GroupInvite,
   GroupMember,
   Me,
+  MyInvite,
   Priority,
   Sound,
   User,
 } from "@shared/types";
 import { z } from "zod";
-import { type AppEnv, type AppRow, type Ctx, fail, jsonBody, parse, type UserRow } from "../lib/context";
+import {
+  type AppEnv,
+  type AppRow,
+  type Ctx,
+  fail,
+  flexibleBody,
+  jsonBody,
+  mediaType,
+  parse,
+  parseForm,
+  readBodyLimited,
+  type UserRow,
+  withEffectiveRole,
+} from "../lib/context";
 import { randomId, sha256Hex } from "../lib/encoding";
 import { oidcConfigured } from "../lib/oidc";
-import { acknowledgeReceipt, type ReceiptRow, toReceipt } from "../lib/receipts";
+import { limitUser } from "../lib/limits";
+import { acknowledgeReceipt, type ReceiptRow, stopRepeats, toReceipt } from "../lib/receipts";
 import { sendMessage } from "../lib/send";
 import { loadSessionUser } from "../lib/session";
 
@@ -65,7 +81,12 @@ export function toUser(u: UserRow): User {
 }
 
 api.get("/me", (c) =>
-  c.json<Me>({ user: toUser(c.get("user")), vapidPublicKey: c.env.VAPID_PUBLIC_KEY, appName: c.env.APP_NAME }),
+  c.json<Me>({
+    user: toUser(c.get("user")),
+    vapidPublicKey: c.env.VAPID_PUBLIC_KEY,
+    appName: c.env.APP_NAME,
+    androidApkUrl: c.env.ANDROID_APK_URL,
+  }),
 );
 
 // Everything below needs an approved account.
@@ -87,6 +108,7 @@ interface FeedRow {
   message_id: string;
   created_at: number;
   read_at: number | null;
+  deleted_at: number | null;
   title: string | null;
   body: string;
   html: number;
@@ -97,6 +119,7 @@ interface FeedRow {
   url_title: string | null;
   app_name: string | null;
   sender_name: string | null;
+  from_me: number | null;
   group_name: string | null;
   r_id: string | null;
   r_retry_seconds: number;
@@ -125,9 +148,11 @@ function toFeedItem(r: FeedRow): FeedItem {
     urlTitle: r.url_title,
     appName: r.app_name,
     senderName: r.sender_name,
+    fromMe: Boolean(r.from_me),
     groupName: r.group_name,
     createdAt: r.created_at,
     readAt: r.read_at,
+    archivedAt: r.deleted_at,
     receipt: r.r_id
       ? toReceipt({
           id: r.r_id,
@@ -150,9 +175,9 @@ function toFeedItem(r: FeedRow): FeedItem {
 }
 
 const FEED_SELECT = `
-  SELECT d.id, d.message_id, d.created_at, d.read_at,
+  SELECT d.id, d.message_id, d.created_at, d.read_at, d.deleted_at,
          m.title, m.body, m.html, m.priority, m.sound, m.sound_url, m.url, m.url_title, m.app_name,
-         COALESCE(s.name, s.email) AS sender_name, g.name AS group_name,
+         COALESCE(s.name, s.email) AS sender_name, m.sender_user_id = d.user_id AS from_me, g.name AS group_name,
          r.id AS r_id, r.retry_seconds AS r_retry_seconds, r.expire_at AS r_expire_at, r.created_at AS r_created_at,
          r.last_sent_at AS r_last_sent_at, r.sent_count AS r_sent_count, r.acknowledged_at AS r_acknowledged_at,
          COALESCE(au.name, au.email) AS r_acknowledged_by_name, r.cancelled_at AS r_cancelled_at,
@@ -164,56 +189,114 @@ const FEED_SELECT = `
   LEFT JOIN receipts r ON r.message_id = m.id
   LEFT JOIN users au ON au.id = r.acknowledged_by`;
 
+// Archiving sets deliveries.deleted_at: the message leaves the feed but stays listed under
+// ?archived=1 until the recipient restores it or deletes it for good.
+
+/** Hides messages whose ttl has passed, wherever the feed lists them. */
+const NOT_EXPIRED = "(m.expires_at IS NULL OR m.expires_at > ?)";
+
+/**
+ * True while an urgent alert is still repeating. Those can't be archived: the alarm would keep
+ * ringing with nothing left in the feed to acknowledge it from.
+ */
+const PENDING_URGENT = `EXISTS (SELECT 1 FROM receipts pr WHERE pr.message_id = deliveries.message_id
+  AND pr.acknowledged_at IS NULL AND pr.cancelled_at IS NULL AND pr.expired_at IS NULL AND pr.expire_at > ?)`;
+
+/** Unread messages in the feed. Binds: user ID, now. */
+const COUNT_UNREAD = `SELECT COUNT(*) AS n FROM deliveries d JOIN messages m ON m.id = d.message_id
+  WHERE d.user_id = ? AND d.deleted_at IS NULL AND d.read_at IS NULL AND ${NOT_EXPIRED}`;
+
+/** Archived messages, counted up to 101 (clients show "100+"). Binds: user ID, now. */
+const COUNT_ARCHIVED = `SELECT COUNT(*) AS n FROM (
+  SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
+  WHERE d.user_id = ? AND d.deleted_at IS NOT NULL AND ${NOT_EXPIRED} LIMIT 101)`;
+
+/**
+ * Urgent alerts still waiting for acknowledgement, however old, and even if the message's ttl
+ * has passed: the alarm is still going. Starts from the few waiting receipts rather than the
+ * user's history (CROSS JOIN fixes the order). Binds: user ID, now.
+ */
+const WAITING_URGENT = `${FEED_SELECT}
+  WHERE d.id IN (
+    SELECT wd.id FROM receipts wr CROSS JOIN deliveries wd ON wd.message_id = wr.message_id AND wd.user_id = ?
+    WHERE wr.acknowledged_at IS NULL AND wr.cancelled_at IS NULL AND wr.expired_at IS NULL AND wr.expire_at > ?
+      AND wd.deleted_at IS NULL)
+  ORDER BY d.created_at DESC, d.id DESC LIMIT 20`;
+
 api.get("/feed", async (c) => {
   const user = c.get("user");
+  const db = c.env.DB;
   const limit = Math.min(Math.max(Number(c.req.query("limit")) || 30, 1), 100);
   const unreadOnly = c.req.query("unread") === "1";
+  const archived = c.req.query("archived") === "1";
   const cursor = c.req.query("cursor");
-  let [cTs, cId] = [Number.MAX_SAFE_INTEGER, "~"];
+  const after: (string | number)[] = [];
   if (cursor) {
     const [ts, id] = cursor.split("_");
-    [cTs, cId] = [Number(ts), id ?? "~"];
-    if (!Number.isFinite(cTs)) fail(400, "Bad cursor");
+    if (!Number.isFinite(Number(ts))) fail(400, "Bad cursor");
+    after.push(Number(ts), Number(ts), id ?? "~");
   }
   const now = Date.now();
-  const { results } = await c.env.DB.prepare(
-    `${FEED_SELECT}
-     WHERE d.user_id = ? AND d.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)
-       ${unreadOnly ? "AND d.read_at IS NULL" : ""}
-       AND (d.created_at < ? OR (d.created_at = ? AND d.id < ?))
-     ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
-  )
-    .bind(user.id, now, cTs, cTs, cId, limit + 1)
-    .all<FeedRow>();
+  // The first cursor condition repeats part of the second so that SQLite can seek to it in the index.
+  const page = db
+    .prepare(
+      `${FEED_SELECT}
+       WHERE d.user_id = ? AND d.deleted_at IS ${archived ? "NOT NULL" : "NULL"} AND ${NOT_EXPIRED}
+         ${unreadOnly ? "AND d.read_at IS NULL" : ""}
+         ${cursor ? "AND d.created_at <= ? AND (d.created_at < ? OR d.id < ?)" : ""}
+       ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
+    )
+    .bind(user.id, now, ...after, limit + 1);
 
-  const unread = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM deliveries d JOIN messages m ON m.id = d.message_id
-     WHERE d.user_id = ? AND d.deleted_at IS NULL AND d.read_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)`,
-  )
-    .bind(user.id, now)
-    .first<{ n: number }>();
+  // The counts and waiting alerts are about the whole feed, so only its first page has them.
+  const extras = cursor
+    ? []
+    : [
+        db.prepare(COUNT_UNREAD).bind(user.id, now),
+        db.prepare(COUNT_ARCHIVED).bind(user.id, now),
+        ...(archived ? [] : [db.prepare(WAITING_URGENT).bind(user.id, now)]),
+      ];
+  const [rows, unread, archivedCount, urgent] = await db.batch([page, ...extras]);
+  const count = (r?: D1Result) => (r ? (r.results[0] as { n: number }).n : null);
 
-  const page = results.slice(0, limit);
-  const last = page.at(-1);
+  const results = rows.results as FeedRow[];
+  const items = results.slice(0, limit);
+  const last = items.at(-1);
   return c.json<FeedPage>({
-    items: page.map(toFeedItem),
+    items: items.map(toFeedItem),
     nextCursor: results.length > limit && last ? `${last.created_at}_${last.id}` : null,
-    unread: unread?.n ?? 0,
+    unread: count(unread),
+    archived: count(archivedCount),
+    urgent: ((urgent?.results ?? []) as FeedRow[]).map(toFeedItem),
   });
 });
 
 api.get("/feed/count", async (c) => {
-  const row = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM deliveries d JOIN messages m ON m.id = d.message_id
-     WHERE d.user_id = ? AND d.deleted_at IS NULL AND d.read_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)`,
-  )
+  const row = await c.env.DB.prepare(COUNT_UNREAD)
     .bind(c.get("user").id, Date.now())
     .first<{ n: number }>();
   return c.json({ unread: row?.n ?? 0 });
 });
 
+/** Permanently deletes everything in the archive. */
+api.delete("/feed/archive", async (c) => {
+  await c.env.DB.prepare("DELETE FROM deliveries WHERE user_id = ? AND deleted_at IS NOT NULL")
+    .bind(c.get("user").id)
+    .run();
+  return c.json({ ok: true });
+});
+
+/** Permanently deletes one archived message. Only archived messages can be deleted. */
+api.delete("/feed/archive/:id", async (c) => {
+  const res = await c.env.DB.prepare("DELETE FROM deliveries WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL")
+    .bind(c.req.param("id"), c.get("user").id)
+    .run();
+  if (!res.meta.changes) fail(404, "Not in your archive");
+  return c.json({ ok: true });
+});
+
 api.get("/feed/:id", async (c) => {
-  const row = await c.env.DB.prepare(`${FEED_SELECT} WHERE d.id = ? AND d.user_id = ? AND d.deleted_at IS NULL`)
+  const row = await c.env.DB.prepare(`${FEED_SELECT} WHERE d.id = ? AND d.user_id = ?`)
     .bind(c.req.param("id"), c.get("user").id)
     .first<FeedRow>();
   if (!row) fail(404, "Not found");
@@ -234,26 +317,72 @@ api.post("/feed/:id/unread", async (c) => {
   return c.json({ ok: true });
 });
 
+const readAllSchema = z.object({ before: z.number().optional() });
+
+/** Marks the whole feed read, or only messages up to `before`, so ones the user hasn't seen yet stay unread. */
 api.post("/feed/read-all", async (c) => {
-  await c.env.DB.prepare("UPDATE deliveries SET read_at = ? WHERE user_id = ? AND read_at IS NULL")
-    .bind(Date.now(), c.get("user").id)
-    .run();
-  return c.json({ ok: true });
-});
-
-api.delete("/feed/:id", async (c) => {
-  await c.env.DB.prepare("UPDATE deliveries SET deleted_at = ? WHERE id = ? AND user_id = ?")
-    .bind(Date.now(), c.req.param("id"), c.get("user").id)
-    .run();
-  return c.json({ ok: true });
-});
-
-/** Removes every read message from the feed. */
-api.post("/feed/clear-read", async (c) => {
+  const { before } = parse(readAllSchema, await flexibleBody(c));
   await c.env.DB.prepare(
-    "UPDATE deliveries SET deleted_at = ? WHERE user_id = ? AND read_at IS NOT NULL AND deleted_at IS NULL",
+    `UPDATE deliveries SET read_at = ?
+     WHERE user_id = ? AND read_at IS NULL AND deleted_at IS NULL AND created_at <= ?`,
   )
-    .bind(Date.now(), c.get("user").id)
+    .bind(Date.now(), c.get("user").id, before ?? Number.MAX_SAFE_INTEGER)
+    .run();
+  return c.json({ ok: true });
+});
+
+/** Moves a message to the archive. Whether it was read is kept, so restoring it brings it back as it was. */
+async function archiveItem(c: Ctx) {
+  const now = Date.now();
+  const res = await c.env.DB.prepare(
+    `UPDATE deliveries SET deleted_at = COALESCE(deleted_at, ?)
+     WHERE id = ? AND user_id = ? AND NOT ${PENDING_URGENT}`,
+  )
+    .bind(now, c.req.param("id"), c.get("user").id, now)
+    .run();
+  if (!res.meta.changes) {
+    const exists = await c.env.DB.prepare("SELECT 1 FROM deliveries WHERE id = ? AND user_id = ?")
+      .bind(c.req.param("id"), c.get("user").id)
+      .first();
+    fail(exists ? 409 : 404, exists ? "Acknowledge this urgent alert before archiving it" : "Not found");
+  }
+  return c.json({ ok: true });
+}
+
+api.post("/feed/:id/archive", archiveItem);
+// Older app and PWA builds "delete" with this; it has always only hidden the message.
+api.delete("/feed/:id", archiveItem);
+
+api.post("/feed/:id/restore", async (c) => {
+  await c.env.DB.prepare("UPDATE deliveries SET deleted_at = NULL WHERE id = ? AND user_id = ?")
+    .bind(c.req.param("id"), c.get("user").id)
+    .run();
+  return c.json({ ok: true });
+});
+
+/**
+ * Archives every read message, except urgent alerts that are still repeating. They all get the
+ * same time, `at`, which restore-batch takes to undo it.
+ */
+async function archiveRead(c: Ctx) {
+  const now = Date.now();
+  const res = await c.env.DB.prepare(
+    `UPDATE deliveries SET deleted_at = ?
+     WHERE user_id = ? AND read_at IS NOT NULL AND deleted_at IS NULL AND NOT ${PENDING_URGENT}`,
+  )
+    .bind(now, c.get("user").id, now)
+    .run();
+  return c.json({ ok: true, at: now, count: res.meta.changes });
+}
+
+api.post("/feed/archive-read", archiveRead);
+api.post("/feed/clear-read", archiveRead); // older clients
+
+/** Undoes one archive-read: puts back the messages archived at exactly `at`. */
+api.post("/feed/restore-batch", async (c) => {
+  const { at } = parse(z.object({ at: z.number() }), await jsonBody(c));
+  await c.env.DB.prepare("UPDATE deliveries SET deleted_at = NULL WHERE user_id = ? AND deleted_at = ?")
+    .bind(c.get("user").id, at)
     .run();
   return c.json({ ok: true });
 });
@@ -276,6 +405,8 @@ async function loadOwnApp(c: Ctx, id: string): Promise<AppRow> {
 }
 
 api.post("/messages", async (c) => {
+  // Shares the account's limit with its API keys.
+  await limitUser(c.env, c.get("user").id);
   const body = (await jsonBody(c)) as Record<string, unknown>;
   const app = typeof body.app_id === "string" && body.app_id ? await loadOwnApp(c, body.app_id) : null;
   const res = await sendMessage(c.env, c.executionCtx as ExecutionContext, c.get("user"), app, body);
@@ -295,6 +426,8 @@ const PUSH_HOSTS = [
 
 const webPushDeviceSchema = z.object({
   name: z.string().trim().min(1).max(80),
+  enable: z.boolean().optional(),
+  replaces: z.string().max(4096).optional(),
   subscription: z.object({
     endpoint: z
       .string()
@@ -311,6 +444,8 @@ const webPushDeviceSchema = z.object({
 /** The Android app registers its Firebase Cloud Messaging token. */
 const fcmDeviceSchema = z.object({
   name: z.string().trim().min(1).max(80),
+  enable: z.boolean().optional(),
+  replaces: z.string().max(4096).optional(),
   fcm: z.object({ token: z.string().regex(/^[A-Za-z0-9_:\-]{100,4096}$/, "Invalid FCM token") }),
 });
 
@@ -357,14 +492,26 @@ api.post("/devices", async (c) => {
     "fcm" in input
       ? (["fcm", input.fcm.token, "", ""] as const)
       : (["webpush", input.subscription.endpoint, input.subscription.keys.p256dh, input.subscription.keys.auth] as const);
-  // Re-subscribing the same browser or phone (or signing in as someone else on it) takes over the endpoint.
+  // Apps re-register on their own (at launch, or when their push token changes), so doing it again
+  // keeps the name and paused state the user chose, unless they asked to turn notifications on.
+  // Signing in as someone else on the same browser or phone takes over the endpoint and resets both.
+  const keep = "devices.user_id = excluded.user_id AND NOT ?";
+  const enable = Number(input.enable ?? false);
+  // Push services sometimes swap a device's endpoint. It's still the same device, so move it over.
+  if (input.replaces) {
+    await c.env.DB.prepare("UPDATE OR IGNORE devices SET endpoint = ? WHERE endpoint = ? AND user_id = ? AND kind = ?")
+      .bind(endpoint, input.replaces, user.id, kind)
+      .run();
+  }
   await c.env.DB.prepare(
     `INSERT INTO devices (id, user_id, name, kind, endpoint, p256dh, auth, user_agent, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, name = excluded.name, kind = excluded.kind,
-       p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent, enabled = 1, last_error = NULL`,
+     ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, kind = excluded.kind,
+       name = CASE WHEN ${keep} THEN devices.name ELSE excluded.name END,
+       enabled = CASE WHEN ${keep} THEN devices.enabled ELSE 1 END,
+       p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent, last_error = NULL`,
   )
-    .bind(randomId(), user.id, input.name, kind, endpoint, p256dh, authKey, ua, now)
+    .bind(randomId(), user.id, input.name, kind, endpoint, p256dh, authKey, ua, now, enable, enable)
     .run();
   const row = await c.env.DB.prepare("SELECT * FROM devices WHERE endpoint = ?").bind(endpoint).first<DeviceRow>();
   return c.json(toDevice(row!), 201);
@@ -541,7 +688,18 @@ api.patch("/apps/:id", async (c) => {
 
 api.delete("/apps/:id", async (c) => {
   const app = await loadOwnApp(c, c.req.param("id"));
-  await c.env.DB.prepare("DELETE FROM apps WHERE id = ?").bind(app.id).run();
+  // Its keys are what could have cancelled its urgent alerts, so close those too.
+  const now = Date.now();
+  const [cancelled] = await c.env.DB.batch<{ id: string }>([
+    c.env.DB.prepare(
+      `UPDATE receipts SET cancelled_at = ?
+       WHERE message_id IN (SELECT id FROM messages WHERE app_id = ?)
+         AND acknowledged_at IS NULL AND cancelled_at IS NULL AND expired_at IS NULL AND expire_at > ?
+       RETURNING id`,
+    ).bind(now, app.id, now),
+    c.env.DB.prepare("DELETE FROM apps WHERE id = ?").bind(app.id),
+  ]);
+  stopRepeats(c.env, c.executionCtx as ExecutionContext, cancelled.results.map((r) => r.id));
   return c.json({ ok: true });
 });
 
@@ -665,7 +823,15 @@ api.get("/groups/:id", async (c) => {
     muted: Boolean(m.muted),
     joinedAt: m.created_at,
   }));
-  return c.json<Group>({ ...toGroup(g), members });
+  const canManage = g.my_role === "owner" || c.get("user").role === "admin";
+  const invites = canManage
+    ? (
+        await c.env.DB.prepare(`${INVITE_SELECT} WHERE i.group_id = ? AND i.created_at > ? ORDER BY i.created_at DESC`)
+          .bind(g.id, Date.now() - INVITE_TTL)
+          .all<InviteRow>()
+      ).results.map(toInvite)
+    : undefined;
+  return c.json<Group>({ ...toGroup(g), members, ...(invites ? { invites } : {}) });
 });
 
 api.patch("/groups/:id", async (c) => {
@@ -688,22 +854,171 @@ api.delete("/groups/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-api.post("/groups/:id/members", async (c) => {
-  const g = await loadGroup(c, c.req.param("id"), "owner");
+// ---------------------------------------------------------------------------
+// Group invitations. Nobody joins a group without accepting, because membership lets the
+// other members send to you directly (see resolveRecipients in lib/send.ts).
+
+/** How long an invitation stays open. */
+export const INVITE_TTL = 30 * 86400_000;
+/** Open invitations a group can have at once. */
+export const MAX_PENDING_INVITES = 50;
+
+interface InviteRow {
+  id: string;
+  group_id: string;
+  email: string;
+  role: "owner" | "member";
+  invited_by_name: string | null;
+  created_at: number;
+}
+
+const toInvite = (r: InviteRow): GroupInvite => ({
+  id: r.id,
+  email: r.email,
+  role: r.role,
+  invitedBy: r.invited_by_name,
+  createdAt: r.created_at,
+  expiresAt: r.created_at + INVITE_TTL,
+});
+
+const INVITE_SELECT = `
+  SELECT i.*, COALESCE(u.name, u.email) AS invited_by_name
+  FROM group_invites i LEFT JOIN users u ON u.id = i.invited_by`;
+
+/**
+ * Invites someone by email. The answer is the same whether or not the address has an account,
+ * so this can't be used to find out who uses Flare. The invitation shows up on the person's
+ * Groups page once they sign in with that address.
+ */
+async function inviteMember(c: Ctx) {
+  const g = await loadGroup(c, c.req.param("id")!, "owner");
   const input = parse(
-    z.object({ email: z.string().trim().toLowerCase().email(), role: z.enum(["owner", "member"]).optional() }),
+    z.object({ email: z.string().trim().toLowerCase().email().max(320), role: z.enum(["owner", "member"]).optional() }),
     await jsonBody(c),
   );
-  const target = await c.env.DB.prepare("SELECT id FROM users WHERE email = ? COLLATE NOCASE AND status = 'active'")
-    .bind(input.email)
-    .first<{ id: string }>();
-  if (!target) fail(404, "No approved user with that email. They need to sign in to Flare first.");
-  await c.env.DB.prepare(
-    "INSERT INTO group_members (group_id, user_id, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+  const now = Date.now();
+  // Members are listed on the group page already, so saying so reveals nothing new.
+  const member = await c.env.DB.prepare(
+    "SELECT 1 FROM group_members gm JOIN users u ON u.id = gm.user_id WHERE gm.group_id = ? AND u.email = ? COLLATE NOCASE",
   )
-    .bind(g.id, target.id, input.role ?? "member", Date.now())
+    .bind(g.id, input.email)
+    .first();
+  if (member) fail(409, "They're already in this group");
+  const pending = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM group_invites WHERE group_id = ? AND created_at > ? AND email != ?",
+  )
+    .bind(g.id, now - INVITE_TTL, input.email)
+    .first<{ n: number }>();
+  if ((pending?.n ?? 0) >= MAX_PENDING_INVITES) {
+    fail(400, `A group can have at most ${MAX_PENDING_INVITES} open invitations. Cancel some first.`);
+  }
+  // Inviting the same address again renews the invitation. A decline stands, so re-inviting
+  // can't be used to keep putting an invitation in front of someone who said no.
+  const user = c.get("user");
+  const row = await c.env.DB.prepare(
+    `INSERT INTO group_invites (id, group_id, email, role, invited_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT (group_id, email) DO UPDATE SET role = excluded.role, invited_by = excluded.invited_by,
+       created_at = excluded.created_at
+     RETURNING *`,
+  )
+    .bind(randomId(), g.id, input.email, input.role ?? "member", user.id, now)
+    .first<Omit<InviteRow, "invited_by_name">>();
+  return c.json(toInvite({ ...row!, invited_by_name: user.name ?? user.email }), 201);
+}
+
+api.post("/groups/:id/invites", inviteMember);
+// The old "add member" route, for web app tabs still running the previous version.
+api.post("/groups/:id/members", inviteMember);
+
+api.delete("/groups/:id/invites/:inviteId", async (c) => {
+  const g = await loadGroup(c, c.req.param("id"), "owner");
+  await c.env.DB.prepare("DELETE FROM group_invites WHERE id = ? AND group_id = ?")
+    .bind(c.req.param("inviteId"), g.id)
     .run();
-  return c.json({ ok: true }, 201);
+  return c.json({ ok: true });
+});
+
+interface MyInviteRow {
+  id: string;
+  group_id: string;
+  role: "owner" | "member";
+  created_at: number;
+  group_name: string;
+  group_slug: string;
+  group_description: string | null;
+  invited_by_name: string | null;
+}
+
+/**
+ * SQL matching the open invitations (alias `i`) addressed to a user: the user's email, which
+ * the identity provider must have verified, not expired and not declined. Bind with
+ * `openInviteArgs`.
+ */
+const OPEN_INVITE = `i.email = (SELECT email FROM users WHERE id = ? AND email_verified = 1)
+  AND i.created_at > ? AND i.declined_at IS NULL`;
+const openInviteArgs = (c: Ctx) => [c.get("user").id, Date.now() - INVITE_TTL];
+
+/** Open invitations for the signed-in user, leaving out groups they're already in. */
+async function myInvites(c: Ctx, id?: string) {
+  const { results } = await c.env.DB.prepare(
+    `SELECT i.id, i.group_id, i.role, i.created_at, g.name AS group_name, g.slug AS group_slug,
+            g.description AS group_description, COALESCE(u.name, u.email) AS invited_by_name
+     FROM group_invites i JOIN groups g ON g.id = i.group_id LEFT JOIN users u ON u.id = i.invited_by
+     WHERE ${OPEN_INVITE} ${id ? "AND i.id = ?" : ""}
+       AND NOT EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = i.group_id AND gm.user_id = ?)
+     ORDER BY i.created_at DESC`,
+  )
+    .bind(...openInviteArgs(c), ...(id ? [id] : []), c.get("user").id)
+    .all<MyInviteRow>();
+  return results;
+}
+
+api.get("/invites", async (c) =>
+  c.json<MyInvite[]>(
+    (await myInvites(c)).map((r) => ({
+      id: r.id,
+      groupId: r.group_id,
+      groupName: r.group_name,
+      groupSlug: r.group_slug,
+      groupDescription: r.group_description,
+      role: r.role,
+      invitedBy: r.invited_by_name,
+      createdAt: r.created_at,
+      expiresAt: r.created_at + INVITE_TTL,
+    })),
+  ),
+);
+
+api.post("/invites/:id/accept", async (c) => {
+  const id = c.req.param("id");
+  const userId = c.get("user").id;
+  // Both statements re-check the invitation, so one cancelled or changed since it was shown
+  // grants nothing more than it says now.
+  const [, used] = await c.env.DB.batch<{ group_id: string }>([
+    c.env.DB.prepare(
+      `INSERT INTO group_members (group_id, user_id, role, created_at)
+       SELECT i.group_id, ?, i.role, ? FROM group_invites i WHERE i.id = ? AND ${OPEN_INVITE}
+       ON CONFLICT DO NOTHING`,
+    ).bind(userId, Date.now(), id, ...openInviteArgs(c)),
+    c.env.DB.prepare(`DELETE FROM group_invites AS i WHERE i.id = ? AND ${OPEN_INVITE} RETURNING group_id`).bind(
+      id,
+      ...openInviteArgs(c),
+    ),
+  ]);
+  const groupId = used?.results[0]?.group_id;
+  if (!groupId) fail(404, "Invitation not found. It may have expired or been cancelled.");
+  return c.json(toGroup(await loadGroup(c, groupId, "member")));
+});
+
+/**
+ * Declining hides the invitation from the invitee. The owners still see it as pending until it
+ * expires, the same as an invitation to an address with no account.
+ */
+api.post("/invites/:id/decline", async (c) => {
+  await c.env.DB.prepare(`UPDATE group_invites AS i SET declined_at = ? WHERE i.id = ? AND ${OPEN_INVITE}`)
+    .bind(Date.now(), c.req.param("id"), ...openInviteArgs(c))
+    .run();
+  return c.json({ ok: true });
 });
 
 api.patch("/groups/:id/members/:userId", async (c) => {
@@ -722,34 +1037,47 @@ api.patch("/groups/:id/members/:userId", async (c) => {
   }
   if (input.role) {
     const g = await loadGroup(c, c.req.param("id"), "owner");
-    if (input.role === "member") await assertAnotherOwner(c, g.id, targetId);
-    await c.env.DB.prepare("UPDATE group_members SET role = ? WHERE group_id = ? AND user_id = ?")
-      .bind(input.role, g.id, targetId)
-      .run();
+    if (input.role === "owner") {
+      await c.env.DB.prepare("UPDATE group_members SET role = 'owner' WHERE group_id = ? AND user_id = ?")
+        .bind(g.id, targetId)
+        .run();
+    } else {
+      await c.env.DB.prepare(`UPDATE group_members SET role = 'member' WHERE group_id = ? AND user_id = ? AND ${NOT_LAST_OWNER}`)
+        .bind(g.id, targetId)
+        .run();
+      await assertNotOwner(c, g.id, targetId);
+    }
   }
   return c.json({ ok: true });
 });
 
-async function assertAnotherOwner(c: Ctx, groupId: string, leavingUserId: string) {
-  const row = await c.env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM group_members WHERE group_id = ? AND role = 'owner' AND user_id != ?",
-  )
-    .bind(groupId, leavingUserId)
-    .first<{ n: number }>();
-  const isOwner = await c.env.DB.prepare(
-    "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'",
-  )
-    .bind(groupId, leavingUserId)
+/**
+ * True for a group_members row unless it's the group's only owner. It's part of the statement
+ * that removes or demotes them, so two owners leaving at the same moment can't both get through.
+ */
+const NOT_LAST_OWNER = `(role != 'owner' OR EXISTS (SELECT 1 FROM group_members o
+  WHERE o.group_id = group_members.group_id AND o.role = 'owner' AND o.user_id != group_members.user_id))`;
+
+/** Someone still an owner after being removed or demoted was the last one (see NOT_LAST_OWNER). */
+async function assertNotOwner(c: Ctx, groupId: string, userId: string) {
+  const owner = await c.env.DB.prepare("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ? AND role = 'owner'")
+    .bind(groupId, userId)
     .first();
-  if (isOwner && !row?.n) fail(400, "A group needs at least one owner. Promote someone else first, or delete the group.");
+  if (owner) fail(400, "A group needs at least one owner. Make someone else an owner first, or delete the group.");
 }
 
 api.delete("/groups/:id/members/:userId", async (c) => {
   const user = c.get("user");
   const targetId = c.req.param("userId");
   const g = await loadGroup(c, c.req.param("id"), targetId === user.id ? "member" : "owner");
-  await assertAnotherOwner(c, g.id, targetId);
-  await c.env.DB.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(g.id, targetId).run();
+  await c.env.DB.batch([
+    c.env.DB.prepare(`DELETE FROM group_members WHERE group_id = ? AND user_id = ? AND ${NOT_LAST_OWNER}`).bind(g.id, targetId),
+    // An invitation renewed while they were joining mustn't let them back in without a new one.
+    c.env.DB.prepare(
+      "DELETE FROM group_invites WHERE group_id = ? AND email = (SELECT email FROM users WHERE id = ?)",
+    ).bind(g.id, targetId),
+  ]);
+  await assertNotOwner(c, g.id, targetId);
   return c.json({ ok: true });
 });
 
@@ -758,6 +1086,22 @@ api.delete("/groups/:id/members/:userId", async (c) => {
 
 const MAX_SOUND_BYTES = 1024 * 1024;
 const SOUND_TYPES = ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave", "audio/ogg", "audio/webm", "audio/aac", "audio/mp4", "audio/x-m4a"];
+
+/**
+ * Whether a file starts like one of the formats above. The declared type comes from the file's
+ * name, so without this a renamed or damaged file is accepted and the alert is then silent.
+ */
+function looksLikeAudio(b: Uint8Array): boolean {
+  const ascii = (at: number, s: string) => [...s].every((ch, i) => b[at + i] === ch.charCodeAt(0));
+  if (ascii(0, "RIFF") && ascii(8, "WAVE")) return true;
+  if (ascii(0, "OggS") || ascii(0, "ID3") || ascii(4, "ftyp")) return true; // Ogg, tagged MP3, M4A
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return true; // WebM
+  // MP3 and AAC frames start with 11 or 12 set bits. Bits 1-2 of the second byte are the layer:
+  // 0 for AAC, 1 or 2 for MP3 (layers III and II). 3 is also what a UTF-16 text file looks like.
+  if (b[0] !== 0xff || b.length < 4) return false;
+  const layer = (b[1] >> 1) & 3;
+  return (b[1] & 0xf6) === 0xf0 || ((b[1] & 0xe0) === 0xe0 && (layer === 1 || layer === 2) && b[2] >> 4 !== 15);
+}
 
 interface SoundRow {
   id: string;
@@ -793,12 +1137,20 @@ api.get("/sounds", async (c) => {
 
 api.post("/sounds", async (c) => {
   const user = c.get("user");
-  const form = await c.req.parseBody();
+  // Leave room for the multipart framing and the name field around a maximum-size file.
+  if (mediaType(c) !== "multipart/form-data") fail(400, "Upload the sound as multipart/form-data");
+  const body = await readBodyLimited(c, MAX_SOUND_BYTES + 64 * 1024);
+  const form = Object.fromEntries((await parseForm(c, body)).entries());
   const file = form.file;
   if (!(file instanceof File)) fail(400, "file is required");
+  if (file.size === 0) fail(400, "That file is empty");
   if (file.size > MAX_SOUND_BYTES) fail(400, "Sounds must be 1 MB or smaller");
   const type = file.type || "application/octet-stream";
   if (!SOUND_TYPES.includes(type)) fail(400, `Unsupported audio type: ${type}. Use MP3, WAV, OGG, AAC or M4A.`);
+  const data = await file.arrayBuffer();
+  if (!looksLikeAudio(new Uint8Array(data))) {
+    fail(400, "That file isn't a sound Flare can play. It may be damaged, or not really audio. Use MP3, WAV, OGG, AAC or M4A.");
+  }
   const name = String(form.name || file.name.replace(/\.[^.]+$/, "")).trim().slice(0, 60);
   const slug = name
     .toLowerCase()
@@ -813,7 +1165,7 @@ api.post("/sounds", async (c) => {
 
   const id = randomId();
   const r2Key = `sounds/${user.id}/${id}`;
-  await c.env.SOUNDS.put(r2Key, await file.arrayBuffer(), { httpMetadata: { contentType: type } });
+  await c.env.SOUNDS.put(r2Key, data, { httpMetadata: { contentType: type } });
   try {
     await c.env.DB.prepare(
       "INSERT INTO sounds (id, user_id, slug, name, r2_key, content_type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -858,7 +1210,7 @@ api.get("/admin/users", async (c) => {
             (SELECT COUNT(*) FROM apps a WHERE a.user_id = u.id) AS app_count
      FROM users u ORDER BY u.status = 'pending' DESC, u.created_at DESC`,
   ).all<UserRow & { device_count: number; app_count: number }>();
-  return c.json(results.map((u) => ({ ...toUser(u), deviceCount: u.device_count, appCount: u.app_count })));
+  return c.json(results.map((u) => ({ ...toUser(withEffectiveRole(u)), deviceCount: u.device_count, appCount: u.app_count })));
 });
 
 api.patch("/admin/users/:id", async (c) => {
@@ -875,5 +1227,5 @@ api.patch("/admin/users/:id", async (c) => {
   if (row.status === "disabled") {
     await c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id).run();
   }
-  return c.json(toUser(row));
+  return c.json(toUser(withEffectiveRole(row)));
 });

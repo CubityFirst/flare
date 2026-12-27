@@ -1,17 +1,20 @@
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import type { Ctx, UserRow } from "./context";
+import { type Ctx, type UserRow, withEffectiveRole } from "./context";
 import { b64urlEncode, randomBytes, sha256Hex } from "./encoding";
 
 export const SESSION_COOKIE = "flare_session";
-const SESSION_TTL = 30 * 24 * 3600 * 1000;
-const RENEW_WITHIN = 15 * 24 * 3600 * 1000;
+/**
+ * Sessions last a fixed time from sign-in, however much they're used. Signing in again is the
+ * only time Flare hears from the provider (it offers no refresh tokens), so this is what makes a
+ * user removed or blocked there lose access. The provider's own session usually makes the web
+ * sign-in a single click.
+ */
+export const WEB_MAX_AGE = 30 * 24 * 3600 * 1000;
 /**
  * The Android app may sit untouched for months while still receiving alerts, and its
- * Acknowledge button needs a live session, so its sessions last longer. They slide too:
- * any API call from the app extends them.
+ * Acknowledge button needs a live session, so its sessions last a year.
  */
-const MOBILE_TTL = 365 * 24 * 3600 * 1000;
-const MOBILE_RENEW_WITHIN = 300 * 24 * 3600 * 1000;
+export const MOBILE_MAX_AGE = 365 * 24 * 3600 * 1000;
 
 function secure(c: Ctx) {
   return new URL(c.req.url).protocol === "https:";
@@ -26,7 +29,7 @@ async function insertSession(c: Ctx, token: string, userId: string, kind: "web" 
       await sha256Hex(token),
       userId,
       now,
-      now + (kind === "mobile" ? MOBILE_TTL : SESSION_TTL),
+      now + (kind === "mobile" ? MOBILE_MAX_AGE : WEB_MAX_AGE),
       c.req.header("user-agent")?.slice(0, 300) ?? null,
       idToken,
       kind,
@@ -43,7 +46,7 @@ export async function createSession(c: Ctx, userId: string, idToken: string | nu
     secure: secure(c),
     sameSite: "Lax",
     path: "/",
-    maxAge: SESSION_TTL / 1000,
+    maxAge: WEB_MAX_AGE / 1000,
   });
 }
 
@@ -71,34 +74,28 @@ export async function loadSessionUser(c: Ctx): Promise<UserRow | null> {
   if (!token) return null;
   const id = await sha256Hex(token);
   const row = await c.env.DB.prepare(
-    `SELECT u.*, s.expires_at AS session_expires_at, s.kind AS session_kind FROM sessions s JOIN users u ON u.id = s.user_id
+    `SELECT u.*, s.created_at AS session_created_at, s.kind AS session_kind
+     FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.id = ? AND s.expires_at > ?`,
   )
     .bind(id, Date.now())
-    .first<UserRow & { session_expires_at: number; session_kind: string }>();
+    .first<UserRow & { session_created_at: number; session_kind: string }>();
   if (!row) return null;
   // A bearer token only works for an app session, and the app's token never works as a cookie.
   const mobile = row.session_kind === "mobile";
   if (mobile !== Boolean(bearer)) return null;
 
-  // Sliding expiry.
-  if (row.session_expires_at - Date.now() < (mobile ? MOBILE_RENEW_WITHIN : RENEW_WITHIN)) {
-    const expires = Date.now() + (mobile ? MOBILE_TTL : SESSION_TTL);
-    c.executionCtx.waitUntil(
-      c.env.DB.prepare("UPDATE sessions SET expires_at = ? WHERE id = ?").bind(expires, id).run(),
-    );
-    if (!mobile) {
-      setCookie(c, SESSION_COOKIE, token, {
-        httpOnly: true,
-        secure: secure(c),
-        sameSite: "Lax",
-        path: "/",
-        maxAge: SESSION_TTL / 1000,
-      });
-    }
+  const now = Date.now();
+  // Sessions from before the fixed lifetime may have slid past it: end them at the cap too, and
+  // delete them so they don't linger.
+  const hardExpiry = row.session_created_at + (mobile ? MOBILE_MAX_AGE : WEB_MAX_AGE);
+  if (now >= hardExpiry) {
+    c.executionCtx.waitUntil(c.env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(id).run());
+    if (!mobile) deleteCookie(c, SESSION_COOKIE, { path: "/", secure: secure(c) });
+    return null;
   }
-  const { session_expires_at: _, session_kind: __, ...user } = row;
-  return user;
+  const { session_created_at: _c, session_kind: _k, ...user } = row;
+  return withEffectiveRole(user, now);
 }
 
 /** Ends the current session and returns its ID token (for the provider's logout), if any. */

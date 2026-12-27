@@ -5,7 +5,9 @@ import type {
   FeedItem,
   FeedPage,
   Group,
+  GroupInvite,
   Me,
+  MyInvite,
   Priority,
   SendMessageRequest,
   SendMessageResponse,
@@ -57,25 +59,32 @@ export const api = {
   me: () => get<Me>("/api/me"),
   logout: () => post<{ ok: true; redirect: string | null }>("/auth/logout"),
 
-  feed: (params: { cursor?: string | null; unread?: boolean }) => {
+  feed: (params: { cursor?: string | null; unread?: boolean; archived?: boolean }) => {
     const q = new URLSearchParams();
     if (params.cursor) q.set("cursor", params.cursor);
     if (params.unread) q.set("unread", "1");
+    if (params.archived) q.set("archived", "1");
     return get<FeedPage>(`/api/feed?${q}`);
   },
   feedItem: (id: string) => get<FeedItem>(`/api/feed/${id}`),
   unreadCount: () => get<{ unread: number }>("/api/feed/count"),
   markRead: (id: string) => post(`/api/feed/${id}/read`),
   markUnread: (id: string) => post(`/api/feed/${id}/unread`),
-  markAllRead: () => post("/api/feed/read-all"),
-  clearRead: () => post("/api/feed/clear-read"),
-  deleteItem: (id: string) => del(`/api/feed/${id}`),
+  /** Marks messages up to `before` (epoch ms) read. */
+  markAllRead: (before: number) => post("/api/feed/read-all", { before }),
+  archiveRead: () => post<{ ok: true; at: number; count: number }>("/api/feed/archive-read"),
+  /** Undoes archiveRead, given the `at` it returned. */
+  restoreBatch: (at: number) => post("/api/feed/restore-batch", { at }),
+  archiveItem: (id: string) => post(`/api/feed/${id}/archive`),
+  restoreItem: (id: string) => post(`/api/feed/${id}/restore`),
+  deleteForever: (id: string) => del(`/api/feed/archive/${id}`),
+  emptyArchive: () => del("/api/feed/archive"),
   acknowledge: (receiptId: string) => post(`/api/receipts/${receiptId}/ack`),
 
   send: (body: SendMessageRequest) => post<SendMessageResponse>("/api/messages", body),
 
   devices: () => get<Device[]>("/api/devices"),
-  registerDevice: (body: { name: string; subscription: PushSubscriptionJSON }) => post<Device>("/api/devices", body),
+  registerDevice: (body: { name: string; enable?: boolean; subscription: PushSubscriptionJSON }) => post<Device>("/api/devices", body),
   updateDevice: (id: string, body: { name?: string; enabled?: boolean }) => patch<Device>(`/api/devices/${id}`, body),
   deleteDevice: (id: string) => del(`/api/devices/${id}`),
 
@@ -96,7 +105,11 @@ export const api = {
   updateGroup: (id: string, body: { name?: string; slug?: string; description?: string | null }) =>
     patch<Group>(`/api/groups/${id}`, body),
   deleteGroup: (id: string) => del(`/api/groups/${id}`),
-  addMember: (id: string, email: string) => post(`/api/groups/${id}/members`, { email }),
+  invite: (id: string, email: string) => post<GroupInvite>(`/api/groups/${id}/invites`, { email }),
+  cancelInvite: (id: string, inviteId: string) => del(`/api/groups/${id}/invites/${inviteId}`),
+  myInvites: () => get<MyInvite[]>("/api/invites"),
+  acceptInvite: (inviteId: string) => post<Group>(`/api/invites/${inviteId}/accept`),
+  declineInvite: (inviteId: string) => post(`/api/invites/${inviteId}/decline`),
   updateMember: (id: string, userId: string, body: { role?: "owner" | "member"; muted?: boolean }) =>
     patch(`/api/groups/${id}/members/${userId}`, body),
   removeMember: (id: string, userId: string) => del(`/api/groups/${id}/members/${userId}`),

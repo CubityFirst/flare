@@ -12,7 +12,7 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { api, errorMessage } from "@/lib/api";
 import { bytes } from "@/lib/format";
-import { playSound } from "@/lib/sounds";
+import { canPlay, playSound } from "@/lib/sounds";
 
 function SoundRow({ sound, onDelete }: { sound: Sound; onDelete?: () => Promise<unknown> }) {
   return (
@@ -27,8 +27,8 @@ function SoundRow({ sound, onDelete }: { sound: Sound; onDelete?: () => Promise<
         <Play />
       </Button>
       <div className="min-w-0 flex-1">
-        <p className="text-sm font-medium">{sound.name}</p>
-        <p className="truncate text-xs text-muted-foreground">
+        <p className="text-sm font-medium wrap-anywhere">{sound.name}</p>
+        <p className="text-xs wrap-anywhere text-muted-foreground">
           <span className="font-mono">{sound.slug}</span>
           {sound.description && ` · ${sound.description}`}
           {sound.size !== undefined && ` · ${bytes(sound.size)}`}
@@ -50,6 +50,9 @@ function SoundRow({ sound, onDelete }: { sound: Sound; onDelete?: () => Promise<
   );
 }
 
+/** Matches the server's limit. */
+const MAX_BYTES = 1024 * 1024;
+
 export function SoundsPage() {
   const qc = useQueryClient();
   const sounds = useQuery({ queryKey: ["sounds"], queryFn: api.sounds });
@@ -58,7 +61,14 @@ export function SoundsPage() {
   const [name, setName] = useState("");
 
   const upload = useMutation({
-    mutationFn: () => api.uploadSound(file!, name),
+    mutationFn: async () => {
+      if (file!.size === 0) throw new Error("That file is empty");
+      if (file!.size > MAX_BYTES) throw new Error("Sounds must be 1 MB or smaller");
+      if (!(await canPlay(file!))) {
+        throw new Error("This browser can't play that file. It may be damaged, or not really audio. Try another MP3 or WAV file.");
+      }
+      return api.uploadSound(file!, name);
+    },
     onSuccess: (s) => {
       toast.success(`Uploaded "${s.name}". Use it with sound: "${s.slug}"`);
       setFile(null);
@@ -112,7 +122,14 @@ export function SoundsPage() {
               </Field>
               <Field>
                 <FieldLabel htmlFor="sound-name">Name</FieldLabel>
-                <Input id="sound-name" required maxLength={60} value={name} onChange={(e) => setName(e.target.value)} />
+                <Input
+                  id="sound-name"
+                  required
+                  maxLength={60}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Filled in from the file name"
+                />
               </Field>
               <Button type="submit" disabled={!file || upload.isPending}>
                 {upload.isPending ? "Uploading…" : "Upload"}

@@ -24,12 +24,30 @@ class FlareStore(context: Context) {
 
   var fcmToken: String?
     get() = prefs.getString("fcmToken", null)
-    set(v) = prefs.edit().putString("fcmToken", v).apply()
+    set(v) {
+      // Versions before `registeredToken` only kept this one, which was the registered one.
+      val old = fcmToken
+      if (old != v && registeredToken == null) registeredToken = old
+      prefs.edit().putString("fcmToken", v).apply()
+    }
+
+  /**
+   * The token Flare last accepted for this phone. After Google swaps the token, Flare needs this
+   * one to know it's still the same phone, however long it takes to get the news through.
+   */
+  var registeredToken: String?
+    get() = prefs.getString("registeredToken", null)
+    set(v) = prefs.edit().putString("registeredToken", v).apply()
 
   /** Raise the alarm volume to full while an urgent alert plays, then put it back. */
   var overrideVolume: Boolean
     get() = prefs.getBoolean("overrideVolume", true)
     set(v) = prefs.edit().putBoolean("overrideVolume", v).apply()
+
+  /** The alarm volume to go back to, while an urgent alert has it raised. */
+  var restoreAlarmVolume: Int?
+    get() = prefs.getInt("restoreAlarmVolume", -1).takeIf { it >= 0 }
+    set(v) = prefs.edit().putInt("restoreAlarmVolume", v ?: -1).apply()
 
   val signedIn: Boolean
     get() = !baseUrl.isNullOrEmpty() && !sessionToken.isNullOrEmpty()

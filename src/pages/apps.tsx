@@ -86,7 +86,9 @@ function AppDialog({
           <DialogHeader>
             <DialogTitle>{app ? "Edit app" : "New app"}</DialogTitle>
             <DialogDescription>
-              An app is a service that sends you notifications, like a backup script or Home Assistant. Each gets its own API keys.
+              {app
+                ? "Change the name, or the priority and sound used when a message doesn't set its own."
+                : "An app is a service that sends you notifications, like a backup script or Home Assistant. You'll get its first API key as soon as it's created."}
             </DialogDescription>
           </DialogHeader>
           <FieldGroup>
@@ -221,7 +223,7 @@ function AppCard({ app, onEdit, onSecret }: { app: App; onEdit: () => void; onSe
               </DropdownMenuItem>
               <Confirm
                 title={`Delete ${app.name}?`}
-                description="All of its API keys stop working immediately. Messages already sent stay in feeds."
+                description="All of its API keys stop working immediately, and its urgent alerts still waiting for someone to acknowledge them are cancelled. Messages already sent stay in feeds."
                 onConfirm={() => remove.mutateAsync()}
               >
                 <DropdownMenuItem variant="destructive" onSelect={(e) => e.preventDefault()}>
@@ -254,8 +256,8 @@ function AppCard({ app, onEdit, onSecret }: { app: App; onEdit: () => void; onSe
                 <Badge variant="outline">Revoked</Badge>
               ) : (
                 <Confirm
-                  title="Revoke this key?"
-                  description="Anything using it will immediately stop being able to send notifications."
+                  title={`Revoke ${k.prefix}…?`}
+                  description={`Anything using this ${app.name} key${k.label ? ` (${k.label})` : ""} will immediately stop being able to send notifications.`}
                   confirmLabel="Revoke"
                   onConfirm={() => revoke.mutateAsync(k.id)}
                 >

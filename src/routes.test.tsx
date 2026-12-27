@@ -25,9 +25,10 @@ const ME: Me = {
   },
   vapidPublicKey: "BExampleKey",
   appName: "Flare",
+  androidApkUrl: "https://flare.test/flare.apk",
 };
 
-const PATHS = ["/", "/send", "/devices", "/apps", "/groups", "/groups/g1", "/sounds", "/docs", "/admin", "/nope"];
+const PATHS = ["/", "/archive", "/send", "/devices", "/apps", "/groups", "/groups/g1", "/sounds", "/docs", "/admin", "/nope"];
 
 beforeAll(() => {
   // Pages read a few browser globals during render; give them inert stand-ins.
@@ -41,9 +42,9 @@ beforeAll(() => {
   g.document ??= { title: "", visibilityState: "visible" };
 });
 
-function render(path: string) {
+function render(path: string, me: Me = ME) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  client.setQueryData(["me"], ME);
+  client.setQueryData(["me"], me);
   const router = createMemoryRouter(routes, { initialEntries: [path] });
   // Errors in a route render as React Router's error element instead of throwing.
   const errors: unknown[] = [];
@@ -69,4 +70,16 @@ describe("routes render when signed in", () => {
       expect(html).not.toContain("Unexpected Application Error");
     });
   }
+});
+
+describe("Android app download", () => {
+  it("links to the deployment's APK", () => {
+    expect(render("/devices").html).toContain('href="https://flare.test/flare.apk"');
+  });
+
+  it("is hidden when the deployment doesn't offer one", () => {
+    const { html, errors } = render("/devices", { ...ME, androidApkUrl: "" });
+    expect(errors).toEqual([]);
+    expect(html).not.toContain("Download APK");
+  });
 });

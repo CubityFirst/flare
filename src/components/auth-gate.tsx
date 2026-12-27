@@ -75,10 +75,13 @@ export function AuthGate() {
         {pending ? <Clock className="size-10 text-muted-foreground" /> : <ShieldX className="size-10 text-destructive" />}
         <div className="space-y-2">
           <h1 className="text-xl font-semibold">{pending ? "Waiting for approval" : "Account disabled"}</h1>
+          {pending && (
+            <p className="max-w-sm text-sm text-muted-foreground">
+              Signed in as <span className="font-medium wrap-anywhere text-foreground">{user.email ?? user.name}</span>
+            </p>
+          )}
           <p className="max-w-sm text-muted-foreground">
-            {pending
-              ? `You're signed in as ${user.email ?? user.name}. An admin needs to approve your account before you can use Flare.`
-              : "An admin has disabled your account."}
+            {pending ? "An admin needs to approve your account before you can use Flare." : "An admin has disabled your account."}
           </p>
         </div>
         <div className="flex gap-2">

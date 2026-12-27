@@ -23,3 +23,31 @@ export const BUILTIN_SOUNDS: BuiltinSound[] = [
 export const DEFAULT_SOUND = "flare";
 
 export const BUILTIN_SOUND_SLUGS = new Set(BUILTIN_SOUNDS.map((s) => s.slug));
+
+/**
+ * Pushover's built-in sounds and the closest Flare sound, for tools that send to the
+ * Pushover-compatible endpoint. "siren" and "none" exist in both and need no entry.
+ */
+export const PUSHOVER_SOUNDS: Record<string, string> = {
+  pushover: "flare",
+  bike: "chime",
+  bugle: "flare",
+  cashregister: "chime",
+  classical: "cascade",
+  cosmic: "cascade",
+  falling: "cascade",
+  gamelan: "chime",
+  incoming: "pulse",
+  intermission: "chime",
+  magic: "cascade",
+  mechanical: "blip",
+  pianobar: "cascade",
+  spacealarm: "klaxon",
+  tugboat: "klaxon",
+  alien: "siren",
+  climb: "siren",
+  persistent: "klaxon",
+  echo: "pulse",
+  updown: "siren",
+  vibrate: "none",
+};

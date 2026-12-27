@@ -1,3 +1,4 @@
+import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
 import type { ReactNode } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import type { Priority } from "../../../shared/types";
@@ -45,6 +46,42 @@ export function Button({
     >
       {loading ? <ActivityIndicator color={p.fg} /> : icon}
       <Text style={[styles.buttonText, { color: p.fg }]}>{title}</Text>
+    </Pressable>
+  );
+}
+
+/** An icon-only button, with room for a finger and a name for screen readers. */
+export function IconButton({ icon, label, onPress }: { icon: keyof typeof MaterialCommunityIcons.glyphMap; label: string; onPress: () => void }) {
+  const c = useColors();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      android_ripple={{ color: "rgba(127,127,127,0.2)", borderless: true, radius: 22 }}
+      style={styles.iconButton}
+    >
+      <MaterialCommunityIcons name={icon} size={24} color={c.text} />
+    </Pressable>
+  );
+}
+
+/** Says a refresh failed while what was loaded before stays on screen. */
+export function RefreshNotice({ message, onRetry, busy }: { message: string; onRetry: () => void; busy: boolean }) {
+  const c = useColors();
+  return (
+    <View style={[styles.notice, { backgroundColor: c.warnSoft }]} accessibilityLiveRegion="polite">
+      <Text style={{ flex: 1, color: c.text, fontSize: 14, lineHeight: 20 }}>Couldn't refresh. {message}</Text>
+      <TextButton title="Retry" onPress={onRetry} disabled={busy} />
+    </View>
+  );
+}
+
+export function TextButton({ title, onPress, disabled }: { title: string; onPress: () => void; disabled?: boolean }) {
+  const c = useColors();
+  return (
+    <Pressable accessibilityRole="button" onPress={onPress} disabled={disabled} style={[styles.textButton, disabled && { opacity: 0.5 }]}>
+      <Text style={{ color: c.accent, fontSize: 14, fontWeight: "600" }}>{title}</Text>
     </Pressable>
   );
 }
@@ -97,6 +134,7 @@ export function Row({
   const c = useColors();
   return (
     <Pressable
+      accessibilityRole={onPress ? "button" : undefined}
       onPress={onPress}
       disabled={!onPress}
       android_ripple={onPress ? { color: "rgba(127,127,127,0.15)" } : undefined}
@@ -129,7 +167,10 @@ const styles = StyleSheet.create({
     gap: 8,
     overflow: "hidden",
   },
-  buttonText: { fontSize: 16, fontWeight: "600" },
+  buttonText: { fontSize: 16, fontWeight: "600", flexShrink: 1, textAlign: "center", paddingVertical: 8 },
+  iconButton: { width: 48, height: 48, alignItems: "center", justifyContent: "center" },
+  notice: { flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 8 },
+  textButton: { minHeight: 48, minWidth: 48, paddingHorizontal: 8, justifyContent: "center" },
   badge: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 },
   badgeText: { fontSize: 12, fontWeight: "600" },
   section: { marginTop: 24, paddingHorizontal: 16 },
@@ -139,6 +180,6 @@ const styles = StyleSheet.create({
   row: { minHeight: 56, paddingHorizontal: 16, paddingVertical: 12, flexDirection: "row", alignItems: "center", gap: 12 },
   rowLabel: { fontSize: 16 },
   rowDetail: { fontSize: 13, lineHeight: 18 },
-  rowValue: { fontSize: 15 },
+  rowValue: { fontSize: 15, flexShrink: 1, textAlign: "right" },
   centered: { flex: 1, alignItems: "center", justifyContent: "center", padding: 32, gap: 16 },
 });
